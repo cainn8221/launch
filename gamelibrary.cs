@@ -129,6 +129,72 @@ static class Library
             catch (UnauthorizedAccessException) { }
             catch (IOException) { if (dir == start + "\\") throw; }
         }
+        // 4. GOG / Ubisoft / EA / standalone PC games via Windows Registry Uninstall keys
+        try
+        {
+            string[] regRoots = new[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            foreach (string subPath in regRoots)
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(subPath))
+                {
+                    if (key == null) continue;
+                    foreach (string subName in key.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var sk = key.OpenSubKey(subName))
+                            {
+                                if (sk == null) continue;
+                                string name = sk.GetValue("DisplayName") as string;
+                                string loc = sk.GetValue("InstallLocation") as string;
+                                string pub = (sk.GetValue("Publisher") as string) ?? "";
+                                if (String.IsNullOrWhiteSpace(name) || String.IsNullOrWhiteSpace(loc)) continue;
+                                if (!Directory.Exists(loc)) continue;
+                                bool isGameVendor =
+                                    subName.EndsWith("_is1", StringComparison.OrdinalIgnoreCase) ||
+                                    pub.IndexOf("GOG", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    pub.IndexOf("Ubisoft", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    pub.IndexOf("Electronic Arts", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    pub.IndexOf("Bethesda", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    pub.IndexOf("Rockstar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    loc.IndexOf("\\Games\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    loc.IndexOf("\\GOG", StringComparison.OrdinalIgnoreCase) >= 0;
+                                if (!isGameVendor) continue;
+                                if (Junk.IsMatch(name)) continue;
+
+                                var exes = Directory.GetFiles(loc, "*.exe", SearchOption.TopDirectoryOnly)
+                                    .Where(x => !Junk.IsMatch(Path.GetFileNameWithoutExtension(x)))
+                                    .OrderByDescending(x => new FileInfo(x).Length)
+                                    .ToList();
+                                if (exes.Count == 0) continue;
+                                if (!seen.Add("reg:" + name.ToLowerInvariant())) continue;
+
+                                long kb = 0;
+                                object szObj = sk.GetValue("EstimatedSize");
+                                if (szObj != null) long.TryParse(Convert.ToString(szObj), out kb);
+                                found.Add(new Game
+                                {
+                                    Key = "pc_reg:" + name.ToLowerInvariant(),
+                                    Name = BoxArt.Title(name.Trim()),
+                                    Platform = "PC",
+                                    Family = "PC",
+                                    Bytes = kb * 1024L,
+                                    DirectLaunch = exes[0],
+                                    Launch = new List<FileEntry> { new FileEntry { Rel = exes[0], Bytes = kb * 1024L } }
+                                });
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+
         return found;
     }
 
@@ -241,6 +307,57 @@ static class Library
                 (String.IsNullOrWhiteSpace(error) ? "" : error));
 
         string prefix = remotePath.TrimEnd('/');
+        var sizesByRel = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        if (clientExe != null)
+        {
+            try
+            {
+                var lsi = new ProcessStartInfo
+                {
+                    FileName = clientExe,
+                    Arguments = "ls -l -r \"" + remotePath + "\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    WorkingDirectory = megaDir
+                };
+                using (var lp = Process.Start(lsi))
+                {
+                    string lsOut = lp.StandardOutput.ReadToEnd();
+                    lp.WaitForExit(300000);
+                    string curDir = prefix;
+                    using (var lr = new StringReader(lsOut ?? ""))
+                    {
+                        string l;
+                        while ((l = lr.ReadLine()) != null)
+                        {
+                            string t = l.Trim();
+                            if (t.Length == 0) continue;
+                            if (t.EndsWith(":") && t.StartsWith("/"))
+                            {
+                                curDir = t.TrimEnd(':', '/');
+                                continue;
+                            }
+                            Match m = Regex.Match(t, @"^[-d]\S*\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$");
+                            if (!m.Success) continue;
+                            if (t.StartsWith("d")) continue;
+                            long sz;
+                            if (!long.TryParse(m.Groups[1].Value, out sz)) continue;
+                            string itemPath = m.Groups[2].Value.Trim().Replace('\\', '/');
+                            string fullRemote = itemPath.StartsWith("/") ? itemPath : (curDir + "/" + itemPath);
+                            if (fullRemote.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string relKey = fullRemote.Substring(prefix.Length).TrimStart('/');
+                                sizesByRel[relKey] = sz;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         var found = new List<FileEntry>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var reader = new StringReader(output ?? ""))
@@ -263,7 +380,9 @@ static class Library
                 string name = slash >= 0 ? rel.Substring(slash + 1) : rel;
                 if (name.IndexOf('.') < 0) continue;
                 seen.Add(rel);
-                found.Add(new FileEntry { Rel = rel, Bytes = 0 });
+                long bytes = 0;
+                sizesByRel.TryGetValue(rel, out bytes);
+                found.Add(new FileEntry { Rel = rel, Bytes = bytes });
             }
         }
         if (found.Count == 0)
@@ -275,9 +394,22 @@ static class Library
 
     public static void DownloadFromMega(string remotePath, string localDir)
     {
+        DownloadFromMega(remotePath, localDir, 0, null);
+    }
+
+    public static void DownloadFromMega(string remotePath, string localDir, long expectedBytes, Action<int, string> onProgress)
+    {
+        DownloadFromMega(remotePath, localDir, expectedBytes, onProgress, null);
+    }
+
+    public static void DownloadFromMega(string remotePath, string localDir, long expectedBytes, Action<int, string> onProgress, Func<bool> isCancelled)
+    {
         if (String.IsNullOrEmpty(remotePath)) throw new ArgumentException("Remote path is empty.");
         remotePath = remotePath.Replace('\\', '/').Trim();
         if (!remotePath.StartsWith("/")) remotePath = "/" + remotePath;
+        localDir = Path.GetFullPath(localDir).TrimEnd('\\', '/');
+        if (localDir.StartsWith("\\\\"))
+            throw new IOException("MEGAcmd cannot download to a network/UNC folder (" + localDir + "). Pick a local drive folder like C:\\ or D:\\.");
         Directory.CreateDirectory(localDir);
 
         string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -305,32 +437,209 @@ static class Library
         if (megaDir == null)
             throw new IOException("MEGAcmd folder not found under %LocalAppData%\\MEGAcmd. Reinstall from https://mega.io/cmd");
 
-        string exe = clientExe ?? getBat;
-        string args = clientExe != null
-            ? "get \"" + remotePath + "\" \"" + localDir + "\""
-            : "\"" + remotePath + "\" \"" + localDir + "\"";
-
-        var psi = new ProcessStartInfo
+        // Clear any leftover/stuck transfers in MEGAcmdServer and stale .getxfer.*.mega temp files
+        if (clientExe != null)
         {
-            FileName = exe,
-            Arguments = args,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            WorkingDirectory = megaDir
-        };
-        using (var p = Process.Start(psi))
-        {
-            string output = p.StandardOutput.ReadToEnd();
-            string error = p.StandardError.ReadToEnd();
-            p.WaitForExit();
-            if (p.ExitCode != 0)
+            try
             {
-                string msg = String.IsNullOrWhiteSpace(error) ? output : error;
-                throw new IOException("MEGA download failed (exit " + p.ExitCode + "):\n" + (msg ?? "").Trim());
+                using (var cp = Process.Start(new ProcessStartInfo { FileName = clientExe, Arguments = "transfers -ca", UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = megaDir }))
+                    cp.WaitForExit(5000);
             }
+            catch { }
         }
+        try
+        {
+            foreach (string stale in Directory.GetFiles(localDir, ".getxfer.*.mega", SearchOption.AllDirectories))
+                try { File.Delete(stale); } catch { }
+        }
+        catch { }
+
+        // Pre-fetch exact remote byte size if library entry was 0 KB
+        if (expectedBytes <= 0 && clientExe != null)
+        {
+            try
+            {
+                if (onProgress != null) onProgress(0, "Checking file size on MEGA...");
+                var lsi = new ProcessStartInfo
+                {
+                    FileName = clientExe,
+                    Arguments = "ls -l -r \"" + remotePath + "\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    WorkingDirectory = megaDir
+                };
+                using (var lp = Process.Start(lsi))
+                {
+                    string lsOut = lp.StandardOutput.ReadToEnd();
+                    lp.WaitForExit(15000);
+                    long sum = 0;
+                    using (var lr = new StringReader(lsOut ?? ""))
+                    {
+                        string l;
+                        while ((l = lr.ReadLine()) != null)
+                        {
+                            string t = l.Trim();
+                            if (!t.StartsWith("-")) continue;
+                            Match m = Regex.Match(t, @"^-\S*\s+\S+\s+(\d+)\s+");
+                            long sz;
+                            if (m.Success && long.TryParse(m.Groups[1].Value, out sz)) sum += sz;
+                        }
+                    }
+                    if (sum > 0) expectedBytes = sum;
+                }
+            }
+            catch { }
+        }
+
+        Func<string, string, int> runMega = delegate(string exePath, string argsStr)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = argsStr,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                WorkingDirectory = localDir
+            };
+            var sbOut = new StringBuilder();
+            var sbErr = new StringBuilder();
+            int lastPctFromOut = -1;
+            long prevBytes = 0;
+            DateTime prevTime = DateTime.UtcNow;
+            double smoothMbps = 0;
+            int zeroTicks = 0;
+            string transferNote = "";
+
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (sbOut) { sbOut.AppendLine(e.Data); }
+                    Match pm = Regex.Match(e.Data, @"(\d{1,3})(?:\.\d+)?\s*%");
+                    if (pm.Success)
+                    {
+                        int parsed;
+                        if (int.TryParse(pm.Groups[1].Value, out parsed)) lastPctFromOut = Math.Max(0, Math.Min(99, parsed));
+                    }
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) lock (sbErr) { sbErr.AppendLine(e.Data); }
+                };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                while (!p.WaitForExit(400))
+                {
+                    if (isCancelled != null && isCancelled())
+                    {
+                        try { p.Kill(); } catch { }
+                        if (clientExe != null)
+                        {
+                            try
+                            {
+                                using (var cp = Process.Start(new ProcessStartInfo { FileName = clientExe, Arguments = "transfers -ca", UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = megaDir }))
+                                    cp.WaitForExit(5000);
+                            }
+                            catch { }
+                        }
+                        throw new OperationCanceledException("Download canceled.");
+                    }
+
+                    if (onProgress == null) continue;
+                    try
+                    {
+                        long curBytes = 0;
+                        string curFile = Path.GetFileName(remotePath.TrimEnd('/'));
+                        var filesNow = Directory.GetFiles(localDir, "*", SearchOption.AllDirectories);
+                        DateTime newest = DateTime.MinValue;
+                        foreach (string f in filesNow)
+                        {
+                            var fi = new FileInfo(f);
+                            curBytes += fi.Length;
+                            if (!fi.Name.StartsWith(".getxfer", StringComparison.OrdinalIgnoreCase) &&
+                                !fi.Name.EndsWith(".mega", StringComparison.OrdinalIgnoreCase) &&
+                                fi.LastWriteTimeUtc >= newest)
+                            {
+                                newest = fi.LastWriteTimeUtc;
+                                curFile = fi.Name;
+                            }
+                        }
+
+                        DateTime now = DateTime.UtcNow;
+                        double dt = Math.Max(0.2, (now - prevTime).TotalSeconds);
+                        double instMbps = Math.Max(0, (curBytes - prevBytes) / 1048576.0 / dt);
+                        smoothMbps = smoothMbps <= 0.01 ? instMbps : (0.2 * instMbps + 0.8 * smoothMbps);
+                        double mbps = smoothMbps;
+                        if (curBytes == prevBytes) zeroTicks++;
+                        else { zeroTicks = 0; transferNote = ""; }
+                        prevBytes = curBytes;
+                        prevTime = now;
+
+                        if (zeroTicks >= 12 && zeroTicks % 12 == 0 && clientExe != null)
+                        {
+                            try
+                            {
+                                using (var tp = Process.Start(new ProcessStartInfo { FileName = clientExe, Arguments = "transfers", UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = megaDir }))
+                                {
+                                    string tr = tp.StandardOutput.ReadToEnd();
+                                    tp.WaitForExit(3000);
+                                    if (!String.IsNullOrWhiteSpace(tr))
+                                    {
+                                        string lastLine = tr.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
+                                        if (lastLine.Length > 45) lastLine = lastLine.Substring(0, 45);
+                                        transferNote = " [" + lastLine.Trim() + "]";
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+
+                        int pct = lastPctFromOut >= 0 ? lastPctFromOut : 0;
+                        if (expectedBytes > 0 && curBytes > 0)
+                            pct = Math.Max(pct, Math.Min(99, (int)((curBytes * 100L) / expectedBytes)));
+
+                        string mbInfo = expectedBytes > 0
+                            ? String.Format("{0:0.0} / {1:0.0} MB ({2}%)  •  {3:0.0} MB/s", curBytes / 1048576.0, expectedBytes / 1048576.0, pct, mbps)
+                            : String.Format("{0:0.0} MB downloaded  •  {1:0.0} MB/s", curBytes / 1048576.0, mbps);
+                        onProgress(pct, curFile + "  —  " + mbInfo + transferNote);
+                    }
+                    catch { }
+                }
+                p.WaitForExit();
+                string errText;
+                lock (sbErr) { errText = sbErr.ToString(); }
+                string outText;
+                lock (sbOut) { outText = sbOut.ToString(); }
+                if (p.ExitCode != 0) throw new IOException(String.IsNullOrWhiteSpace(errText) ? outText : errText);
+                if (onProgress != null) onProgress(100, "Download complete.");
+                return p.ExitCode;
+            }
+        };
+
+        int exit = -1;
+        string msg = "";
+        if (clientExe != null)
+        {
+            try { exit = runMega(clientExe, "get \"" + remotePath + "\" \"" + localDir + "\""); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { exit = 1; msg = ex.Message; }
+        }
+        if (exit != 0 && getBat != null)
+        {
+            if (isCancelled != null && isCancelled()) throw new OperationCanceledException("Download canceled.");
+            try { exit = runMega(getBat, "\"" + remotePath + "\" \"" + localDir + "\""); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { exit = 1; msg = ex.Message; }
+        }
+
+        if (exit != 0)
+            throw new IOException("MEGA download failed (exit " + exit + "):\n" + (msg ?? "").Trim());
     }
 
     public static void UploadToMega(string localPath, string remoteDir)
@@ -2968,7 +3277,7 @@ class NetflixHomePanel : Panel
         var homeFeedsHost = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 166,
+            Height = 250,
             BackColor = Color.FromArgb(11, 14, 12),
             Padding = new Padding(24, 10, 24, 8)
         };
@@ -3011,7 +3320,7 @@ class NetflixHomePanel : Panel
         var feedPrevBtn = new Button
         {
             Text = "‹",
-            Left = 24, Top = 42, Width = 28, Height = 108,
+            Left = 24, Top = 44, Width = 32, Height = 188,
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.FromArgb(18, 25, 20),
             ForeColor = Color.FromArgb(57, 255, 20),
@@ -3024,7 +3333,7 @@ class NetflixHomePanel : Panel
         var feedNextBtn = new Button
         {
             Text = "›",
-            Left = 400, Top = 42, Width = 28, Height = 108,
+            Left = 400, Top = 44, Width = 32, Height = 188,
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.FromArgb(18, 25, 20),
             ForeColor = Color.FromArgb(57, 255, 20),
@@ -3036,9 +3345,9 @@ class NetflixHomePanel : Panel
 
         var feedsStrip = new Panel
         {
-            Left = 58, Top = 42,
+            Left = 64, Top = 44,
             Width = 340,
-            Height = 114,
+            Height = 192,
             BackColor = Color.FromArgb(11, 14, 12)
         };
         Action positionFeedControls = delegate
@@ -3046,9 +3355,9 @@ class NetflixHomePanel : Panel
             int w = homeFeedsHost.ClientSize.Width;
             viewAllFeeds.Left = Math.Max(300, w - 124);
             feedPrevBtn.Left = 24;
-            feedNextBtn.Left = Math.Max(260, w - 52);
-            feedsStrip.Left = 58;
-            feedsStrip.Width = Math.Max(200, w - 116);
+            feedNextBtn.Left = Math.Max(260, w - 56);
+            feedsStrip.Left = 64;
+            feedsStrip.Width = Math.Max(200, w - 128);
             feedPrevBtn.BringToFront();
             feedNextBtn.BringToFront();
         };
@@ -3076,7 +3385,7 @@ class NetflixHomePanel : Panel
         feedNextBtn.Click += delegate
         {
             if (loadedFeedItems.Count == 0) return;
-            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 240));
+            int cols = Math.Max(2, Math.Min(3, feedsStrip.ClientSize.Width / 300));
             if (feedOffset + cols < loadedFeedItems.Count)
             {
                 feedOffset++;
@@ -3108,7 +3417,7 @@ class NetflixHomePanel : Panel
                 feedsStrip.ResumeLayout(true);
                 return;
             }
-            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 240));
+            int cols = Math.Max(2, Math.Min(3, feedsStrip.ClientSize.Width / 300));
             if (feedOffset > Math.Max(0, items.Count - cols)) feedOffset = Math.Max(0, items.Count - cols);
             feedPrevBtn.Visible = feedOffset > 0;
             feedNextBtn.Visible = feedOffset + cols < items.Count;
@@ -3125,7 +3434,7 @@ class NetflixHomePanel : Panel
 
                 var fc = new Panel
                 {
-                    Left = fi * (cardW + gap), Top = 0, Width = cardW, Height = 108,
+                    Left = fi * (cardW + gap), Top = 0, Width = cardW, Height = 186,
                     BackColor = Color.FromArgb(18, 25, 20),
                     Cursor = Cursors.Hand
                 };
@@ -3141,14 +3450,13 @@ class NetflixHomePanel : Panel
                 };
 
                 bool hasImg = !String.IsNullOrEmpty(fItem.ImageUrl);
-                int txLeft = hasImg ? 98 : 12;
-                int txW = Math.Max(80, cardW - txLeft - 10);
+                int txW = Math.Max(120, cardW - 24);
                 PictureBox fPic = null;
                 if (hasImg)
                 {
                     fPic = new PictureBox
                     {
-                        Left = 10, Top = 12, Width = 80, Height = 84,
+                        Left = 10, Top = 10, Width = cardW - 20, Height = 88,
                         BackColor = Color.FromArgb(11, 14, 12),
                         SizeMode = PictureBoxSizeMode.Zoom,
                         Cursor = Cursors.Hand
@@ -3157,26 +3465,27 @@ class NetflixHomePanel : Panel
                     fc.Controls.Add(fPic);
                 }
 
+                int textTop = hasImg ? 104 : 16;
                 var sLbl = new Label
                 {
-                    Left = txLeft, Top = 10, Width = txW, Height = 16,
-                    Font = new Font("Consolas", 7.8f, FontStyle.Bold),
+                    Left = 12, Top = textTop, Width = txW, Height = 16,
+                    Font = new Font("Consolas", 8f, FontStyle.Bold),
                     ForeColor = accentCol,
                     Text = fItem.Source,
                     Cursor = Cursors.Hand
                 };
                 var tLbl = new Label
                 {
-                    Left = txLeft, Top = 30, Width = txW, Height = 44,
-                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    Left = 12, Top = textTop + 20, Width = txW, Height = 40,
+                    Font = new Font("Segoe UI", 10.2f, FontStyle.Bold),
                     ForeColor = Color.White,
                     Text = fItem.Title,
                     Cursor = Cursors.Hand
                 };
                 var dLbl = new Label
                 {
-                    Left = txLeft, Top = 80, Width = txW, Height = 18,
-                    Font = new Font("Segoe UI", 8.2f),
+                    Left = 12, Top = 162, Width = txW, Height = 18,
+                    Font = new Font("Segoe UI", 8.5f),
                     ForeColor = Color.FromArgb(134, 179, 146),
                     Text = (String.IsNullOrEmpty(fItem.Date) ? "Latest" : fItem.Date) + "  •  Read more ›",
                     Cursor = Cursors.Hand
@@ -3796,10 +4105,26 @@ static class Emulators
         if (!Standalone.TryGetValue(platform, out standalone) || String.IsNullOrEmpty(standalone) || !File.Exists(standalone))
         {
             // Also try bundled paths even if not in config yet
-            if (String.Equals(platform, "NES", StringComparison.OrdinalIgnoreCase))
+            bool isNesRom = String.Equals(platform, "NES", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(Path.GetExtension(romPath), ".nes", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(Path.GetExtension(romPath), ".fds", StringComparison.OrdinalIgnoreCase);
+            if (isNesRom)
             {
-                string mesen = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "Mesen", "Mesen.exe");
-                if (File.Exists(mesen)) standalone = mesen;
+                string mesen = MesenExePath;
+                if (!File.Exists(mesen))
+                {
+                    try
+                    {
+                        DownloadAndInstallMesen(null, null);
+                    }
+                    catch { }
+                }
+                if (File.Exists(mesen))
+                {
+                    standalone = mesen;
+                    Standalone["NES"] = mesen;
+                    Standalone["nes"] = mesen;
+                }
             }
             else if (String.Equals(platform, "SNES", StringComparison.OrdinalIgnoreCase))
             {
@@ -4252,12 +4577,12 @@ class FeedsPanel : Panel
             var card = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 104,
+                Height = 132,
                 BackColor = Color.FromArgb(18, 24, 20),
-                Padding = new Padding(10),
+                Padding = new Padding(12),
                 Cursor = Cursors.Hand
             };
-            var spacer = new Panel { Dock = DockStyle.Top, Height = 10, BackColor = Color.FromArgb(11, 14, 12) };
+            var spacer = new Panel { Dock = DockStyle.Top, Height = 14, BackColor = Color.FromArgb(11, 14, 12) };
 
             card.Paint += delegate(object ps, PaintEventArgs pe)
             {
@@ -4268,13 +4593,13 @@ class FeedsPanel : Panel
             };
 
             bool hasImg = !String.IsNullOrEmpty(item.ImageUrl);
-            int textLeft = hasImg ? 182 : 14;
+            int textLeft = hasImg ? 242 : 18;
             PictureBox pic = null;
             if (hasImg)
             {
                 pic = new PictureBox
                 {
-                    Left = 12, Top = 10, Width = 158, Height = 84,
+                    Left = 14, Top = 10, Width = 212, Height = 112,
                     BackColor = Color.FromArgb(11, 14, 12),
                     SizeMode = PictureBoxSizeMode.Zoom,
                     Cursor = Cursors.Hand
@@ -4284,27 +4609,27 @@ class FeedsPanel : Panel
 
             var srcLbl = new Label
             {
-                Left = textLeft, Top = 10, Width = 620, Height = 16,
-                Font = new Font("Consolas", 8f, FontStyle.Bold),
+                Left = textLeft, Top = 12, Width = 620, Height = 18,
+                Font = new Font("Consolas", 8.5f, FontStyle.Bold),
                 ForeColor = item.Source.Contains("STEAM") || item.Source.Contains("PC UPDATE") ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0),
                 Text = item.Source + (String.IsNullOrEmpty(item.Date) ? "" : ("   •   " + item.Date)),
                 Cursor = Cursors.Hand
             };
             var titleLbl = new Label
             {
-                Left = textLeft, Top = 28, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 24,
+                Left = textLeft, Top = 34, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 28,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                Font = new Font("Consolas", 11f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
                 ForeColor = Color.White,
                 Text = item.Title,
                 Cursor = Cursors.Hand
             };
             var sumLbl = new Label
             {
-                Left = textLeft, Top = 54, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 40,
+                Left = textLeft, Top = 66, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 54,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                Font = new Font("Segoe UI", 9f),
-                ForeColor = Color.FromArgb(170, 200, 180),
+                Font = new Font("Segoe UI", 9.8f),
+                ForeColor = Color.FromArgb(175, 205, 185),
                 Text = item.Summary,
                 Cursor = Cursors.Hand
             };
@@ -4592,6 +4917,7 @@ class MainForm : Form
     readonly ToolStripMenuItem miFeeds = new ToolStripMenuItem("Feeds & Updates");
     readonly ToolStripMenuItem miScan = new ToolStripMenuItem("Scan library");
     readonly ToolStripMenuItem miScanPc = new ToolStripMenuItem("Scan Installed PC Games");
+    readonly ToolStripMenuItem miAddPcGame = new ToolStripMenuItem("Add Installed Game...");
     readonly ToolStripMenuItem miFolder = new ToolStripMenuItem("Change folder");
     readonly ToolStripMenuItem miArt = new ToolStripMenuItem("Get box art");
     readonly ToolStripMenuItem miEmu = new ToolStripMenuItem("Emulators & API Keys");
@@ -4706,14 +5032,14 @@ class MainForm : Form
         sort.Items.AddRange(new object[] { "Name", "Size" });
         sort.SelectedIndex = 0;
 
-        updateReadyPill = MakeButton("★ Update Ready", 126);
-        updateReadyPill.BackColor = Accent;
-        updateReadyPill.ForeColor = Color.FromArgb(8, 12, 9);
+        updateReadyPill = MakeButton("Up to Date", 118);
+        updateReadyPill.BackColor = Raised;
+        updateReadyPill.ForeColor = Color.FromArgb(110, 140, 118);
         updateReadyPill.Font = new Font("Consolas", 9f, FontStyle.Bold);
         updateReadyPill.Top = 9;
-        updateReadyPill.Left = bar.Width - 520;
+        updateReadyPill.Left = bar.Width - 512;
         updateReadyPill.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        updateReadyPill.Visible = false;
+        updateReadyPill.Visible = true;
         updateReadyPill.Click += delegate { CheckForAppUpdate(); };
 
         bar.Controls.AddRange(new Control[] { hamburgerBtn, brand, updateReadyPill, searchLbl, search, sort });
@@ -4726,7 +5052,7 @@ class MainForm : Form
         {
             miHome, miAll, miSystems, miFeeds,
             new ToolStripSeparator(),
-            miRandom, miScan, miScanPc, miFolder, miArt, miEmu, miSyncBackup, miSyncRestore, miFullscreen,
+            miRandom, miScan, miScanPc, miAddPcGame, miFolder, miArt, miEmu, miSyncBackup, miSyncRestore, miFullscreen,
             new ToolStripSeparator(),
             miUpdate
         });
@@ -4893,6 +5219,7 @@ class MainForm : Form
         miFeeds.Click += delegate { ShowFeeds(); };
         miScan.Click += delegate { ChooseFolder(); };
         miScanPc.Click += delegate { StartScanInstalledPc(); };
+        miAddPcGame.Click += delegate { AddManualPcGameDialog(); };
         miFolder.Click += delegate { ChooseFolder(); };
         miArt.Click += delegate { StartArt(); };
         miEmu.Click += delegate { EditEmulators(); };
@@ -4976,6 +5303,7 @@ class MainForm : Form
             EnsureEmulatorPackOnFirstRun();
             EnsureSgdbKey();
             AutoStartMegaAndScan();
+            if (!File.Exists(Stored("installed_pc.txt"))) StartScanInstalledPc();
             SilentUpdateCheck();
         };
     }
@@ -5571,26 +5899,109 @@ class MainForm : Form
             : (baseRemote + "/" + rel);
 
         status.Text = "Downloading " + g.Name + " from MEGA...";
-        var worker = new BackgroundWorker();
-        worker.DoWork += delegate
+        Exception dlErr = null;
+        bool canceled = false;
+        using (var dlg = new Form())
         {
-            Library.DownloadFromMega(remoteTarget, destDir);
-        };
-        worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
-        {
-            if (e.Error != null)
+            dlg.Text = "MEGA Download — " + g.Name;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.ClientSize = new Size(490, 138);
+            dlg.MaximizeBox = false;
+            dlg.MinimizeBox = false;
+            dlg.ControlBox = false;
+            dlg.BackColor = Back;
+            dlg.ForeColor = Fore;
+            dlg.Font = Font;
+
+            var lbl = new Label { Left = 16, Top = 14, Width = 458, Height = 22, Font = new Font("Consolas", 10f, FontStyle.Bold), ForeColor = Accent, Text = "Downloading " + g.Name + " from MEGA..." };
+            var bar = new ProgressBar { Left = 16, Top = 44, Width = 458, Height = 20, Minimum = 0, Maximum = 100, Style = g.Bytes > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee };
+            var detail = new Label { Left = 16, Top = 72, Width = 350, Height = 22, ForeColor = Color.FromArgb(150, 185, 160), Text = "Connecting to MEGA..." };
+            var cancelBtn = MakeButton("Cancel", 94);
+            cancelBtn.Left = 380; cancelBtn.Top = 92;
+            cancelBtn.Click += delegate
             {
-                string msg = e.Error.GetBaseException().Message;
-                status.Text = "MEGA download failed for " + g.Name + ".";
-                MessageBox.Show(this, "Could not download " + g.Name + " from MEGA:\n\n" + msg, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                canceled = true;
+                cancelBtn.Enabled = false;
+                detail.Text = "Canceling transfer...";
+            };
+            dlg.Controls.AddRange(new Control[] { lbl, bar, detail, cancelBtn });
+
+            var worker = new BackgroundWorker { WorkerReportsProgress = true };
+            worker.DoWork += delegate
+            {
+                Library.DownloadFromMega(remoteTarget, destDir, g.Bytes,
+                    delegate(int pct, string txt) { worker.ReportProgress(pct, txt); },
+                    delegate { return canceled; });
+            };
+            worker.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
+            {
+                if (g.Bytes > 0 || e.ProgressPercentage > 0)
+                {
+                    bar.Style = ProgressBarStyle.Continuous;
+                    bar.Value = Math.Max(0, Math.Min(100, e.ProgressPercentage));
+                }
+                if (e.UserState is string) detail.Text = (string)e.UserState;
+            };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                if (e.Error != null) dlErr = e.Error.GetBaseException();
+                if (!dlg.IsDisposed) dlg.Close();
+            };
+            dlg.Shown += delegate { worker.RunWorkerAsync(); };
+            dlg.ShowDialog(this);
+        }
+
+        if (canceled || dlErr is OperationCanceledException)
+        {
+            status.Text = "MEGA download canceled.";
+        }
+        else if (dlErr != null)
+        {
+            status.Text = "MEGA download failed for " + g.Name + ".";
+            MessageBox.Show(this, "Could not download " + g.Name + " from MEGA:\n\n" + dlErr.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        else
+        {
+            status.Text = "Downloaded " + g.Name + " to " + destDir;
+            string setupExe = null;
+            try
+            {
+                var exes = Directory.GetFiles(destDir, "*.exe", SearchOption.AllDirectories);
+                setupExe = exes.FirstOrDefault(x => Path.GetFileName(x).StartsWith("setup", StringComparison.OrdinalIgnoreCase));
+                if (setupExe == null && Emulators.IsPc(g.Platform))
+                    setupExe = exes.FirstOrDefault(x => !Regex.IsMatch(Path.GetFileNameWithoutExtension(x), "unins|redist|dxweb|dotnet|vc_?red|crash", RegexOptions.IgnoreCase));
+            }
+            catch { }
+
+            if (!String.IsNullOrEmpty(setupExe) && File.Exists(setupExe))
+            {
+                var run = MessageBox.Show(this,
+                    g.Name + " finished downloading to:\n" + destDir + "\n\nLaunch " + Path.GetFileName(setupExe) + " now?",
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (run == DialogResult.Yes)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = setupExe,
+                            WorkingDirectory = Path.GetDirectoryName(setupExe),
+                            UseShellExecute = true
+                        });
+                        status.Text = "Launched " + Path.GetFileName(setupExe) + " for " + g.Name + ".";
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, "Could not launch " + setupExe + ":\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
             }
             else
             {
-                status.Text = "Downloaded " + g.Name + " to " + destDir;
                 MessageBox.Show(this, g.Name + " finished downloading to:\n" + destDir, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-        };
-        worker.RunWorkerAsync();
+        }
     }
 
     void DownloadBoxArtFromGoogle(Game g)
@@ -6015,8 +6426,19 @@ class MainForm : Form
         };
         w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
         {
-            if (e.Error == null && e.Result is bool && (bool)e.Result)
-                updateReadyPill.Visible = true;
+            bool hasUpdate = (e.Error == null && e.Result is bool && (bool)e.Result);
+            if (hasUpdate)
+            {
+                updateReadyPill.Text = "★ Update Ready";
+                updateReadyPill.BackColor = Accent;
+                updateReadyPill.ForeColor = Color.FromArgb(8, 12, 9);
+            }
+            else
+            {
+                updateReadyPill.Text = "Up to Date";
+                updateReadyPill.BackColor = Raised;
+                updateReadyPill.ForeColor = Color.FromArgb(110, 140, 118);
+            }
         };
         w.RunWorkerAsync();
     }
@@ -6114,6 +6536,94 @@ class MainForm : Form
             File.WriteAllLines(Stored("installed_pc.txt"), lines, Encoding.UTF8);
         }
         catch { }
+    }
+
+    void AddManualPcGameDialog()
+    {
+        using (var d = new Form())
+        {
+            d.Text = "Add Installed PC Game";
+            d.FormBorderStyle = FormBorderStyle.FixedDialog;
+            d.StartPosition = FormStartPosition.CenterParent;
+            d.ClientSize = new Size(520, 175);
+            d.MaximizeBox = false;
+            d.MinimizeBox = false;
+            d.BackColor = Back;
+            d.ForeColor = Fore;
+            d.Font = Font;
+
+            var l1 = new Label { Left = 14, Top = 14, Width = 490, Text = "Game Executable (.exe) or Steam/Shortcut (.url):" };
+            var exeBox = new TextBox { Left = 14, Top = 36, Width = 406, BackColor = Raised, ForeColor = Fore };
+            var browseBtn = MakeButton("Browse...", 82); browseBtn.Left = 426; browseBtn.Top = 34;
+
+            var l2 = new Label { Left = 14, Top = 72, Width = 490, Text = "Game Title:" };
+            var nameBox = new TextBox { Left = 14, Top = 94, Width = 492, BackColor = Raised, ForeColor = Fore };
+
+            var addBtn = MakeButton("Add to Library", 130); addBtn.Left = 280; addBtn.Top = 132;
+            addBtn.BackColor = Accent; addBtn.ForeColor = Color.FromArgb(8, 12, 9);
+            addBtn.DialogResult = DialogResult.OK;
+            var cancelBtn = MakeButton("Cancel", 90); cancelBtn.Left = 416; cancelBtn.Top = 132;
+            cancelBtn.DialogResult = DialogResult.Cancel;
+
+            browseBtn.Click += delegate
+            {
+                using (var ofd = new OpenFileDialog { Filter = "Games & Shortcuts|*.exe;*.url;*.lnk|All Files|*.*", Title = "Select Game Executable" })
+                {
+                    if (ofd.ShowDialog(d) != DialogResult.OK) return;
+                    exeBox.Text = ofd.FileName;
+                    if (String.IsNullOrWhiteSpace(nameBox.Text))
+                    {
+                        string guess = Path.GetFileNameWithoutExtension(ofd.FileName);
+                        string parent = Path.GetFileName(Path.GetDirectoryName(ofd.FileName) ?? "");
+                        if (Regex.IsMatch(guess, "^(game|launch|start|bin|win64|shipping)$", RegexOptions.IgnoreCase) && !String.IsNullOrEmpty(parent))
+                            guess = parent;
+                        nameBox.Text = BoxArt.Title(guess);
+                    }
+                }
+            };
+
+            d.Controls.AddRange(new Control[] { l1, exeBox, browseBtn, l2, nameBox, addBtn, cancelBtn });
+            d.AcceptButton = addBtn;
+            d.CancelButton = cancelBtn;
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+
+            string targetExe = exeBox.Text.Trim();
+            string title = nameBox.Text.Trim();
+            if (String.IsNullOrEmpty(targetExe) || (!File.Exists(targetExe) && !targetExe.StartsWith("steam://", StringComparison.OrdinalIgnoreCase)))
+            {
+                MessageBox.Show(this, "Please select a valid game executable.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (String.IsNullOrEmpty(title)) title = BoxArt.Title(Path.GetFileNameWithoutExtension(targetExe));
+
+            long sizeBytes = 0;
+            try
+            {
+                string gameDir = Path.GetDirectoryName(targetExe);
+                if (Directory.Exists(gameDir))
+                {
+                    foreach (string f in Directory.GetFiles(gameDir, "*", SearchOption.TopDirectoryOnly))
+                        try { sizeBytes += new FileInfo(f).Length; } catch { }
+                }
+            }
+            catch { }
+
+            installedPcGames.RemoveAll(x => String.Equals(x.Name, title, StringComparison.OrdinalIgnoreCase));
+            installedPcGames.Add(new Game
+            {
+                Key = "pc_manual:" + title.ToLowerInvariant(),
+                Name = title,
+                Platform = "PC",
+                Family = "PC",
+                Bytes = sizeBytes,
+                DirectLaunch = targetExe,
+                Launch = new List<FileEntry> { new FileEntry { Rel = targetExe, Bytes = sizeBytes } }
+            });
+            SaveInstalledPcGames();
+            Refill();
+            status.Text = "Added installed PC game: " + title;
+            StartArt();
+        }
     }
 
     void StartScanInstalledPc()
@@ -6648,8 +7158,14 @@ class MainForm : Form
                     }
                 }
             };
-            var updEmuBtn = MakeButton("Check Emulator Updates", 180); updEmuBtn.Left = 12; updEmuBtn.Top = 232;
+            var updEmuBtn = MakeButton("Check Emulator Updates", 170); updEmuBtn.Left = 12; updEmuBtn.Top = 232;
             updEmuBtn.Click += delegate { CheckEmulatorUpdates(); };
+            var dlPackBtn = MakeButton("Install / Repair Emulators", 164); dlPackBtn.Left = 188; dlPackBtn.Top = 232;
+            dlPackBtn.Click += delegate
+            {
+                Emulators.EmuPackInitDone = false;
+                EnsureEmulatorPackOnFirstRun();
+            };
             var ok = MakeButton("Save", 90); ok.DialogResult = DialogResult.OK; ok.Left = 360; ok.Top = 232;
             var cancel = MakeButton("Cancel", 90); cancel.DialogResult = DialogResult.Cancel; cancel.Left = 460; cancel.Top = 232;
 
@@ -6668,7 +7184,7 @@ class MainForm : Form
                 using (var d = new FolderBrowserDialog())
                     if (d.ShowDialog(f) == DialogResult.OK) t2.Text = d.SelectedPath;
             };
-            f.Controls.AddRange(new Control[] { l1, t1, b1, l2, t2, b2, l3, t3, hint, biosBtn, updEmuBtn, ok, cancel });
+            f.Controls.AddRange(new Control[] { l1, t1, b1, l2, t2, b2, l3, t3, hint, biosBtn, updEmuBtn, dlPackBtn, ok, cancel });
             f.AcceptButton = ok;
             f.CancelButton = cancel;
             if (f.ShowDialog(this) == DialogResult.OK)
@@ -6964,9 +7480,210 @@ class MainForm : Form
         }
     }
 
+    void InstallPcGameFromMega(Game g)
+    {
+        if (g == null || g.Launch == null || g.Launch.Count == 0) return;
+        string cfgPath = Stored("pc_install_dir.txt");
+        string defaultRoot = "";
+        try { if (File.Exists(cfgPath)) defaultRoot = File.ReadAllText(cfgPath, Encoding.UTF8).Trim(); } catch { }
+        if (String.IsNullOrEmpty(defaultRoot) || !Directory.Exists(defaultRoot))
+            defaultRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games");
+
+        string targetRoot;
+        using (var d = new FolderBrowserDialog())
+        {
+            d.Description = "Choose target PC install folder (setup files will download here, run, and auto-clean)";
+            if (Directory.Exists(defaultRoot)) d.SelectedPath = defaultRoot;
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            targetRoot = d.SelectedPath;
+        }
+        try { Directory.CreateDirectory(store); File.WriteAllText(cfgPath, targetRoot, Encoding.UTF8); } catch { }
+
+        string safeName = Regex.Replace(g.Name ?? "PCGame", "[^A-Za-z0-9_ -]", "").Trim();
+        if (safeName.Length == 0) safeName = "PCGame";
+        string stagingDir = Path.Combine(targetRoot, "_setup_temp_" + safeName + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+
+        string baseRemote = root.Substring(5).TrimEnd('/');
+        string rel = g.Launch[0].Rel.Replace('\\', '/').TrimStart('/');
+        int lastSlash = rel.LastIndexOf('/');
+        string remoteTarget = lastSlash >= 0 ? (baseRemote + "/" + rel.Substring(0, lastSlash)) : (baseRemote + "/" + rel);
+
+        Exception dlError = null;
+        bool canceled = false;
+
+        using (var dlg = new Form())
+        {
+            dlg.Text = "Installing PC Game — " + g.Name;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.ClientSize = new Size(460, 130);
+            dlg.MaximizeBox = false;
+            dlg.MinimizeBox = false;
+            dlg.ControlBox = false;
+            dlg.BackColor = Back;
+            dlg.ForeColor = Fore;
+            dlg.Font = Font;
+
+            var lbl = new Label
+            {
+                Left = 16, Top = 16, Width = 428, Height = 22,
+                Font = new Font("Consolas", 10f, FontStyle.Bold),
+                ForeColor = Accent,
+                Text = "Downloading setup files for " + g.Name + "..."
+            };
+            var bar = new ProgressBar { Left = 16, Top = 44, Width = 428, Height = 18, Minimum = 0, Maximum = 100, Style = g.Bytes > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee };
+            var detail = new Label { Left = 16, Top = 70, Width = 330, Height = 20, ForeColor = Color.FromArgb(150, 185, 160), Text = "Connecting to MEGA..." };
+            var cancelBtn = MakeButton("Cancel", 90);
+            cancelBtn.Left = 354; cancelBtn.Top = 86;
+            cancelBtn.Click += delegate { canceled = true; dlg.Close(); };
+            dlg.Controls.AddRange(new Control[] { lbl, bar, detail, cancelBtn });
+
+            var worker = new BackgroundWorker { WorkerReportsProgress = true };
+            worker.DoWork += delegate
+            {
+                Library.DownloadFromMega(remoteTarget, stagingDir, g.Bytes,
+                    delegate(int pct, string txt) { worker.ReportProgress(pct, txt); },
+                    delegate { return canceled; });
+            };
+            worker.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
+            {
+                if (g.Bytes > 0 || e.ProgressPercentage > 0)
+                {
+                    bar.Style = ProgressBarStyle.Continuous;
+                    bar.Value = Math.Max(0, Math.Min(100, e.ProgressPercentage));
+                }
+                if (e.UserState is string) detail.Text = (string)e.UserState;
+            };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                if (e.Error != null) dlError = e.Error.GetBaseException();
+                if (!dlg.IsDisposed) dlg.Close();
+            };
+            dlg.Shown += delegate { worker.RunWorkerAsync(); };
+            dlg.ShowDialog(this);
+        }
+
+        if (canceled || dlError != null)
+        {
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
+            if (dlError != null)
+                MessageBox.Show(this, "Could not download setup files:\n\n" + dlError.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        // Extract any archives in stagingDir
+        try
+        {
+            foreach (string arch in Directory.GetFiles(stagingDir, "*.*", SearchOption.AllDirectories)
+                .Where(f => Regex.IsMatch(Path.GetExtension(f), @"^\.(zip|7z|rar)$", RegexOptions.IgnoreCase)).ToList())
+            {
+                if (Emulators.TryExtractAnyArchive(arch, Path.GetDirectoryName(arch)))
+                    try { File.Delete(arch); } catch { }
+            }
+        }
+        catch { }
+
+        var exes = Directory.GetFiles(stagingDir, "*.exe", SearchOption.AllDirectories).ToList();
+        string setupExe = exes.FirstOrDefault(x => Path.GetFileName(x).StartsWith("setup", StringComparison.OrdinalIgnoreCase))
+            ?? exes.FirstOrDefault(x => !Regex.IsMatch(Path.GetFileNameWithoutExtension(x), "unins|redist|dxweb|dotnet|vc_?red|crash", RegexOptions.IgnoreCase));
+
+        if (String.IsNullOrEmpty(setupExe) || !File.Exists(setupExe))
+        {
+            MessageBox.Show(this, "Setup files are in:\n" + stagingDir + "\n\nNo setup.exe was found automatically.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        DateTime installStart = DateTime.Now;
+        Process setupProc = null;
+        try
+        {
+            setupProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = setupExe,
+                WorkingDirectory = Path.GetDirectoryName(setupExe),
+                UseShellExecute = true
+            });
+            status.Text = "Running installer for " + g.Name + " — setup files will clean up on exit...";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Could not start installer:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (setupProc != null)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { setupProc.WaitForExit(); } catch { }
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    try
+                    {
+                        if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true);
+                        break;
+                    }
+                    catch { Thread.Sleep(600); }
+                }
+
+                // Auto-detect newly installed .exe under targetRoot (excluding any _setup_temp_)
+                string foundExe = null;
+                try
+                {
+                    var candidates = Directory.GetFiles(targetRoot, "*.exe", SearchOption.AllDirectories)
+                        .Where(x => x.IndexOf("_setup_temp_", StringComparison.OrdinalIgnoreCase) < 0)
+                        .Where(x => !Regex.IsMatch(Path.GetFileNameWithoutExtension(x), "unins|setup|redist|dxweb|dotnet|vc_?red|crash", RegexOptions.IgnoreCase))
+                        .Select(x => new FileInfo(x))
+                        .Where(fi => fi.CreationTime >= installStart.AddMinutes(-1) || fi.LastWriteTime >= installStart.AddMinutes(-1))
+                        .OrderByDescending(fi => fi.Length)
+                        .ToList();
+                    if (candidates.Count > 0) foundExe = candidates[0].FullName;
+                }
+                catch { }
+
+                if (IsHandleCreated)
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (!String.IsNullOrEmpty(foundExe))
+                        {
+                            g.DirectLaunch = foundExe;
+                            installedPcGames.RemoveAll(x => String.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase));
+                            installedPcGames.Add(new Game
+                            {
+                                Key = "pc_local:" + g.Name.ToLowerInvariant(),
+                                Name = g.Name,
+                                Platform = "PC",
+                                Family = "PC",
+                                Bytes = g.Bytes,
+                                DirectLaunch = foundExe,
+                                Launch = new List<FileEntry> { new FileEntry { Rel = foundExe, Bytes = g.Bytes } }
+                            });
+                            SaveInstalledPcGames();
+                            status.Text = "Installed " + g.Name + " and cleaned up setup files!";
+                        }
+                        else
+                        {
+                            StartScanInstalledPc();
+                            status.Text = "Cleaned up setup files for " + g.Name + ".";
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     void PlayFromMega(Game g)
     {
         if (g == null || g.Launch == null || g.Launch.Count == 0) return;
+        string firstFile = g.Launch[0].Rel.Replace('\\', '/');
+        string firstBase = Path.GetFileName(firstFile);
+        string firstExt = Path.GetExtension(firstFile).TrimStart('.').ToLowerInvariant();
+        if (Emulators.IsPc(g.Platform) && (firstBase.StartsWith("setup", StringComparison.OrdinalIgnoreCase) || firstExt == "rar" || firstExt == "zip" || firstExt == "7z"))
+        {
+            InstallPcGameFromMega(g);
+            return;
+        }
         string baseRemote = root.Substring(5).TrimEnd('/');
         string rel = g.Launch[0].Rel.Replace('\\', '/').TrimStart('/');
         int lastSlash = rel.LastIndexOf('/');
@@ -7001,24 +7718,42 @@ class MainForm : Form
             };
             var bar = new ProgressBar
             {
-                Left = 16, Top = 46, Width = 408, Height = 18,
-                Style = ProgressBarStyle.Marquee
+                Left = 16, Top = 42, Width = 408, Height = 18,
+                Minimum = 0, Maximum = 100,
+                Style = g.Bytes > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee
+            };
+            var detail = new Label
+            {
+                Left = 16, Top = 68, Width = 310, Height = 20,
+                ForeColor = Color.FromArgb(150, 185, 160),
+                Text = "Connecting to MEGA..."
             };
             var cancelBtn = MakeButton("Cancel", 90);
             cancelBtn.Left = 334;
-            cancelBtn.Top = 78;
+            cancelBtn.Top = 82;
             cancelBtn.Click += delegate
             {
                 canceled = true;
                 dlg.Close();
             };
 
-            dlg.Controls.AddRange(new Control[] { lbl, bar, cancelBtn });
+            dlg.Controls.AddRange(new Control[] { lbl, bar, detail, cancelBtn });
 
-            var worker = new BackgroundWorker();
+            var worker = new BackgroundWorker { WorkerReportsProgress = true };
             worker.DoWork += delegate
             {
-                Library.DownloadFromMega(remoteTarget, tempDir);
+                Library.DownloadFromMega(remoteTarget, tempDir, g.Bytes,
+                    delegate(int pct, string txt) { worker.ReportProgress(pct, txt); },
+                    delegate { return canceled; });
+            };
+            worker.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
+            {
+                if (g.Bytes > 0 || e.ProgressPercentage > 0)
+                {
+                    bar.Style = ProgressBarStyle.Continuous;
+                    bar.Value = Math.Max(0, Math.Min(100, e.ProgressPercentage));
+                }
+                if (e.UserState is string) detail.Text = (string)e.UserState;
             };
             worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
