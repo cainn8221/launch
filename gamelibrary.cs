@@ -3513,7 +3513,17 @@ class MainForm : Form
     bool isDraggingSide;
     readonly TextBox search = new TextBox();
     readonly ComboBox sort = new ComboBox();
-    readonly Button homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn, updateBtn;
+    readonly Button hamburgerBtn;
+    readonly ContextMenuStrip navMenu = new ContextMenuStrip();
+    readonly ToolStripMenuItem miHome = new ToolStripMenuItem("Home");
+    readonly ToolStripMenuItem miAll = new ToolStripMenuItem("Browse All");
+    readonly ToolStripMenuItem miSystems = new ToolStripMenuItem("Systems");
+    readonly ToolStripMenuItem miFeeds = new ToolStripMenuItem("Feeds & Updates");
+    readonly ToolStripMenuItem miScan = new ToolStripMenuItem("Scan library");
+    readonly ToolStripMenuItem miFolder = new ToolStripMenuItem("Change folder");
+    readonly ToolStripMenuItem miArt = new ToolStripMenuItem("Get box art");
+    readonly ToolStripMenuItem miEmu = new ToolStripMenuItem("Emulators & API Keys");
+    readonly ToolStripMenuItem miUpdate = new ToolStripMenuItem("Update App (GitHub)");
     readonly Label status = new Label();
 
     Button MakeButton(string text, int width)
@@ -3553,29 +3563,68 @@ class MainForm : Form
 
         Emulators.Load();
 
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 52, BackColor = Side, Padding = new Padding(10, 6, 10, 6) };
+        var bar = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = Side, Padding = new Padding(10, 8, 12, 8) };
+        hamburgerBtn = MakeButton("☰", 42);
+        hamburgerBtn.Left = 10;
+        hamburgerBtn.Top = 8;
+        hamburgerBtn.Height = 32;
+        hamburgerBtn.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
+
         var brand = new Label
         {
             Text = "SWB ARCADE",
             AutoSize = true,
             ForeColor = Accent,
-            Font = new Font("Consolas", 15f, FontStyle.Bold),
-            Margin = new Padding(2, 6, 14, 0)
+            Font = new Font("Consolas", 14.5f, FontStyle.Bold),
+            Left = 62,
+            Top = 12
         };
-        homeBtn = MakeButton("Home", 72);
-        allBtn = MakeButton("Browse All", 88);
-        systemsBtn = MakeButton("Systems", 78);
-        feedsBtn = MakeButton("Feeds", 72);
-        scan = MakeButton("Scan library", 100);
-        folder = MakeButton("Folder", 70);
-        getArt = MakeButton("Get box art", 92);
-        emuBtn = MakeButton("Emulators", 86);
-        updateBtn = MakeButton("Update", 72);
-        search.Width = 210; search.Margin = new Padding(4, 9, 4, 4); search.BackColor = Raised; search.ForeColor = Fore; search.BorderStyle = BorderStyle.FixedSingle;
-        sort.DropDownStyle = ComboBoxStyle.DropDownList; sort.Width = 100; sort.Margin = new Padding(4, 9, 4, 4); sort.BackColor = Raised; sort.ForeColor = Fore;
+
+        var searchLbl = new Label
+        {
+            Text = "Search",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(150, 185, 160),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Top = 15,
+            Left = bar.Width - 385
+        };
+        search.Width = 220;
+        search.Top = 11;
+        search.Left = bar.Width - 335;
+        search.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        search.BackColor = Raised;
+        search.ForeColor = Fore;
+        search.BorderStyle = BorderStyle.FixedSingle;
+
+        sort.DropDownStyle = ComboBoxStyle.DropDownList;
+        sort.Width = 98;
+        sort.Top = 11;
+        sort.Left = bar.Width - 108;
+        sort.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        sort.BackColor = Raised;
+        sort.ForeColor = Fore;
         sort.Items.AddRange(new object[] { "Name", "Size" });
         sort.SelectedIndex = 0;
-        bar.Controls.AddRange(new Control[] { brand, homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn, updateBtn, new Label { Text = "Search", AutoSize = true, ForeColor = Color.FromArgb(179, 179, 179), Margin = new Padding(12, 12, 0, 0) }, search, sort });
+
+        bar.Controls.AddRange(new Control[] { hamburgerBtn, brand, searchLbl, search, sort });
+
+        navMenu.BackColor = Color.FromArgb(18, 24, 20);
+        navMenu.ForeColor = Fore;
+        navMenu.ShowImageMargin = false;
+        navMenu.Font = new Font("Consolas", 10f, FontStyle.Bold);
+        navMenu.Items.AddRange(new ToolStripItem[]
+        {
+            miHome, miAll, miSystems, miFeeds,
+            new ToolStripSeparator(),
+            miScan, miFolder, miArt, miEmu,
+            new ToolStripSeparator(),
+            miUpdate
+        });
+        hamburgerBtn.Click += delegate
+        {
+            navMenu.Show(hamburgerBtn, new Point(0, hamburgerBtn.Height + 2));
+        };
 
         side.Dock = DockStyle.Left; side.Width = 228; side.BackColor = Side; side.ForeColor = Fore; side.BorderStyle = BorderStyle.None; side.IntegralHeight = false;
         side.DrawMode = DrawMode.OwnerDrawFixed;
@@ -3729,15 +3778,15 @@ class MainForm : Form
 
         Controls.Add(feedsPanel); Controls.Add(homePanel); Controls.Add(grid); Controls.Add(side); Controls.Add(status); Controls.Add(bar);
 
-        homeBtn.Click += delegate { ShowNetflixHome(); };
-        allBtn.Click += delegate { ShowAllGames(); };
-        systemsBtn.Click += delegate { ShowSystemsHome(); };
-        feedsBtn.Click += delegate { ShowFeeds(); };
-        scan.Click += delegate { ChooseFolder(); };
-        folder.Click += delegate { ChooseFolder(); };
-        getArt.Click += delegate { StartArt(); };
-        emuBtn.Click += delegate { EditEmulators(); };
-        updateBtn.Click += delegate { CheckForAppUpdate(); };
+        miHome.Click += delegate { ShowNetflixHome(); };
+        miAll.Click += delegate { ShowAllGames(); };
+        miSystems.Click += delegate { ShowSystemsHome(); };
+        miFeeds.Click += delegate { ShowFeeds(); };
+        miScan.Click += delegate { ChooseFolder(); };
+        miFolder.Click += delegate { ChooseFolder(); };
+        miArt.Click += delegate { StartArt(); };
+        miEmu.Click += delegate { EditEmulators(); };
+        miUpdate.Click += delegate { CheckForAppUpdate(); };
         search.TextChanged += delegate
         {
             if (!String.IsNullOrEmpty(search.Text)) { feedsView = false; netflixHome = false; }
@@ -4503,7 +4552,7 @@ class MainForm : Form
         worker.RunWorkerAsync();
     }
 
-    void SetBusy(bool busy) { scan.Enabled = folder.Enabled = getArt.Enabled = !busy; }
+    void SetBusy(bool busy) { miScan.Enabled = miFolder.Enabled = miArt.Enabled = !busy; }
 
     void EnsureSgdbKey()
     {
@@ -4644,14 +4693,10 @@ class MainForm : Form
         bool isAll = !feedsView && !netflixHome && !systemsHome && view == "All games";
         bool isSys = !feedsView && !netflixHome && systemsHome;
         bool isFeeds = feedsView;
-        homeBtn.BackColor = isHome ? Accent : Raised;
-        homeBtn.ForeColor = isHome ? Color.FromArgb(8, 12, 9) : Fore;
-        allBtn.BackColor = isAll ? Accent : Raised;
-        allBtn.ForeColor = isAll ? Color.FromArgb(8, 12, 9) : Fore;
-        systemsBtn.BackColor = isSys ? Accent : Raised;
-        systemsBtn.ForeColor = isSys ? Color.FromArgb(8, 12, 9) : Fore;
-        feedsBtn.BackColor = isFeeds ? Accent : Raised;
-        feedsBtn.ForeColor = isFeeds ? Color.FromArgb(8, 12, 9) : Fore;
+        miHome.ForeColor = isHome ? Accent : Fore;
+        miAll.ForeColor = isAll ? Accent : Fore;
+        miSystems.ForeColor = isSys ? Accent : Fore;
+        miFeeds.ForeColor = isFeeds ? Accent : Fore;
     }
 
     void Filter() { Filter(false); }
@@ -4743,7 +4788,7 @@ class MainForm : Form
 
     void CheckForAppUpdate()
     {
-        updateBtn.Enabled = false;
+        miUpdate.Enabled = false;
         status.Text = "Checking GitHub (cainn8221/launch) for SWB Launcher updates...";
 
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -4761,7 +4806,7 @@ class MainForm : Form
         };
         worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
         {
-            updateBtn.Enabled = true;
+            miUpdate.Enabled = true;
             if (e.Error != null)
             {
                 status.Text = "Update check failed.";
