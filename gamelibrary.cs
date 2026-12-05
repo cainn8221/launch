@@ -3445,7 +3445,7 @@ class MainForm : Form
     bool isDraggingSide;
     readonly TextBox search = new TextBox();
     readonly ComboBox sort = new ComboBox();
-    readonly Button homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn;
+    readonly Button homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn, updateBtn;
     readonly Label status = new Label();
 
     Button MakeButton(string text, int width)
@@ -3502,11 +3502,12 @@ class MainForm : Form
         folder = MakeButton("Folder", 70);
         getArt = MakeButton("Get box art", 92);
         emuBtn = MakeButton("Emulators", 86);
+        updateBtn = MakeButton("Update", 72);
         search.Width = 210; search.Margin = new Padding(4, 9, 4, 4); search.BackColor = Raised; search.ForeColor = Fore; search.BorderStyle = BorderStyle.FixedSingle;
         sort.DropDownStyle = ComboBoxStyle.DropDownList; sort.Width = 100; sort.Margin = new Padding(4, 9, 4, 4); sort.BackColor = Raised; sort.ForeColor = Fore;
         sort.Items.AddRange(new object[] { "Name", "Size" });
         sort.SelectedIndex = 0;
-        bar.Controls.AddRange(new Control[] { brand, homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn, new Label { Text = "Search", AutoSize = true, ForeColor = Color.FromArgb(179, 179, 179), Margin = new Padding(12, 12, 0, 0) }, search, sort });
+        bar.Controls.AddRange(new Control[] { brand, homeBtn, allBtn, systemsBtn, feedsBtn, scan, folder, getArt, emuBtn, updateBtn, new Label { Text = "Search", AutoSize = true, ForeColor = Color.FromArgb(179, 179, 179), Margin = new Padding(12, 12, 0, 0) }, search, sort });
 
         side.Dock = DockStyle.Left; side.Width = 228; side.BackColor = Side; side.ForeColor = Fore; side.BorderStyle = BorderStyle.None; side.IntegralHeight = false;
         side.DrawMode = DrawMode.OwnerDrawFixed;
@@ -3668,6 +3669,7 @@ class MainForm : Form
         folder.Click += delegate { ChooseFolder(); };
         getArt.Click += delegate { StartArt(); };
         emuBtn.Click += delegate { EditEmulators(); };
+        updateBtn.Click += delegate { CheckForAppUpdate(); };
         search.TextChanged += delegate
         {
             if (!String.IsNullOrEmpty(search.Text)) { feedsView = false; netflixHome = false; }
@@ -4648,6 +4650,132 @@ class MainForm : Form
         if (sort.SelectedIndex == 1) list = list.OrderByDescending(g => g.Bytes);
         grid.EmptyText = games.Count == 0 ? "Your library is empty. Press Scan library." : "Nothing here yet. Click Systems to go back.";
         grid.Show(list.ToList(), keepScroll);
+    }
+
+    static string DownloadTextWithFallback(params string[] urls)
+    {
+        Exception lastErr = null;
+        foreach (string u in urls)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(u);
+                req.UserAgent = "SWBLauncher/1.0";
+                req.Timeout = 15000;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                using (var resp = req.GetResponse())
+                using (var s = resp.GetResponseStream())
+                using (var r = new StreamReader(s, Encoding.UTF8))
+                    return r.ReadToEnd();
+            }
+            catch (Exception ex) { lastErr = ex; }
+        }
+        throw lastErr ?? new IOException("Could not reach GitHub.");
+    }
+
+    void CheckForAppUpdate()
+    {
+        updateBtn.Enabled = false;
+        status.Text = "Checking GitHub (cainn8221/launch) for SWB Launcher updates...";
+
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+        string localCs = Path.Combine(baseDir, "GameLibrary.cs");
+
+        var worker = new BackgroundWorker();
+        worker.DoWork += delegate(object s, DoWorkEventArgs e)
+        {
+            string remoteCode = DownloadTextWithFallback(
+                "https://raw.githubusercontent.com/cainn8221/launch/main/GameLibrary.cs",
+                "https://raw.githubusercontent.com/cainn8221/launch/master/GameLibrary.cs"
+            );
+            e.Result = remoteCode;
+        };
+        worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            updateBtn.Enabled = true;
+            if (e.Error != null)
+            {
+                status.Text = "Update check failed.";
+                MessageBox.Show(this,
+                    "Could not check GitHub (cainn8221/launch) for updates:\n\n" + e.Error.GetBaseException().Message +
+                    "\n\nMake sure GameLibrary.cs is uploaded to the root of your public repo.",
+                    "SWB Launcher Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string remoteCode = (string)e.Result;
+            if (String.IsNullOrWhiteSpace(remoteCode) || remoteCode.IndexOf("class MainForm", StringComparison.Ordinal) < 0)
+            {
+                MessageBox.Show(this, "Downloaded file from GitHub does not look like a valid GameLibrary.cs.", "SWB Launcher Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (File.Exists(localCs))
+            {
+                string current = File.ReadAllText(localCs, Encoding.UTF8);
+                if (String.Equals(current.Replace("\r\n", "\n"), remoteCode.Replace("\r\n", "\n"), StringComparison.Ordinal))
+                {
+                    status.Text = "SWB Launcher is up to date.";
+                    MessageBox.Show(this, "You already have the latest version from cainn8221/launch!", "SWB Launcher Update", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+            }
+
+            var ans = MessageBox.Show(this,
+                "A newer GameLibrary.cs is available on GitHub (cainn8221/launch).\n\nDownload, compile, and restart SWB Launcher now?",
+                "Update Available", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (ans != DialogResult.Yes) { status.Text = "Update canceled."; return; }
+
+            try
+            {
+                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                string csc = Path.Combine(winDir, @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+                if (!File.Exists(csc)) csc = Path.Combine(winDir, @"Microsoft.NET\Framework\v4.0.30319\csc.exe");
+                if (!File.Exists(csc)) throw new FileNotFoundException("Could not find .NET csc.exe compiler.");
+
+                if (File.Exists(localCs)) File.Copy(localCs, localCs + ".bak", true);
+                File.WriteAllText(localCs, remoteCode, Encoding.UTF8);
+
+                string curExe = Application.ExecutablePath;
+                string newExe = Path.Combine(baseDir, "SWBLauncher.new.exe");
+                if (File.Exists(newExe)) File.Delete(newExe);
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = csc,
+                    Arguments = "/nologo /target:winexe /out:\"" + newExe + "\" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll \"" + localCs + "\"",
+                    WorkingDirectory = baseDir,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string outTxt = p.StandardOutput.ReadToEnd() + "\n" + p.StandardError.ReadToEnd();
+                    p.WaitForExit(60000);
+                    if (p.ExitCode != 0 || !File.Exists(newExe))
+                        throw new IOException("Compile failed:\n" + outTxt.Trim());
+                }
+
+                string bat = Path.Combine(Path.GetTempPath(), "swb_update_" + Guid.NewGuid().ToString("N") + ".bat");
+                string script =
+                    "@echo off\r\n" +
+                    "timeout /t 1 /nobreak >nul\r\n" +
+                    "move /y \"" + newExe + "\" \"" + curExe + "\" >nul\r\n" +
+                    "start \"\" \"" + curExe + "\"\r\n" +
+                    "del \"%~f0\"\r\n";
+                File.WriteAllText(bat, script, Encoding.ASCII);
+
+                Process.Start(new ProcessStartInfo { FileName = bat, UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                Application.Exit();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Update failed:\n\n" + ex.Message, "SWB Launcher Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        worker.RunWorkerAsync();
     }
 
     void CheckEmulatorUpdates()
