@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -18,7 +19,7 @@ class FileEntry { public string Rel; public long Bytes; }
 
 class Game
 {
-    public string Key, Name, Platform, Family, Art;
+    public string Key, Name, Platform, Family, Art, DirectLaunch;
     public long Bytes;
     public List<FileEntry> Launch = new List<FileEntry>();
 }
@@ -330,6 +331,213 @@ static class Library
                 throw new IOException("MEGA download failed (exit " + p.ExitCode + "):\n" + (msg ?? "").Trim());
             }
         }
+    }
+
+    public static void UploadToMega(string localPath, string remoteDir)
+    {
+        if (String.IsNullOrEmpty(localPath) || (!File.Exists(localPath) && !Directory.Exists(localPath)))
+            throw new IOException("Local path not found: " + localPath);
+        remoteDir = (remoteDir ?? "/MEGA/SWBLauncher_Backup").Replace('\\', '/').Trim();
+        if (!remoteDir.StartsWith("/")) remoteDir = "/" + remoteDir;
+
+        string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] megaDirs = new[]
+        {
+            Path.Combine(localApp, "MEGAcmd"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "MEGAcmd"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "MEGAcmd")
+        };
+
+        string megaDir = null, clientExe = null, putBat = null;
+        foreach (string dir in megaDirs)
+        {
+            if (String.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+            string c = Path.Combine(dir, "MEGAclient.exe");
+            string b = Path.Combine(dir, "mega-put.bat");
+            if (File.Exists(c) || File.Exists(b))
+            {
+                megaDir = dir;
+                if (File.Exists(c)) clientExe = c;
+                if (File.Exists(b)) putBat = b;
+                break;
+            }
+        }
+        if (megaDir == null)
+            throw new IOException("MEGAcmd folder not found under %LocalAppData%\\MEGAcmd.");
+
+        if (clientExe != null)
+        {
+            try
+            {
+                using (var mk = Process.Start(new ProcessStartInfo { FileName = clientExe, Arguments = "mkdir -p \"" + remoteDir + "\"", UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = megaDir }))
+                    mk.WaitForExit(15000);
+            }
+            catch { }
+        }
+
+        string exe = clientExe ?? putBat;
+        string args = clientExe != null
+            ? "put \"" + localPath + "\" \"" + remoteDir + "\""
+            : "\"" + localPath + "\" \"" + remoteDir + "\"";
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            Arguments = args,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            WorkingDirectory = megaDir
+        };
+        using (var p = Process.Start(psi))
+        {
+            string output = p.StandardOutput.ReadToEnd();
+            string error = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+            {
+                string msg = String.IsNullOrWhiteSpace(error) ? output : error;
+                throw new IOException("MEGA upload failed (exit " + p.ExitCode + "):\n" + (msg ?? "").Trim());
+            }
+        }
+    }
+
+    public static List<Game> ScanInstalledPcGames()
+    {
+        var found = new List<Game>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Steam games (all library folders via libraryfolders.vdf + appmanifest_*.acf)
+        try
+        {
+            string steamRoot = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
+            if (String.IsNullOrEmpty(steamRoot))
+                steamRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam");
+            if (!String.IsNullOrEmpty(steamRoot) && Directory.Exists(steamRoot))
+            {
+                var libDirs = new List<string>();
+                string mainApps = Path.Combine(steamRoot.Replace('/', '\\'), "steamapps");
+                if (Directory.Exists(mainApps)) libDirs.Add(mainApps);
+
+                string vdf = Path.Combine(mainApps, "libraryfolders.vdf");
+                if (File.Exists(vdf))
+                {
+                    string vdfTxt = File.ReadAllText(vdf, Encoding.UTF8);
+                    foreach (Match m in Regex.Matches(vdfTxt, "\"path\"\\s+\"([^\"]+)\"", RegexOptions.IgnoreCase))
+                    {
+                        string p = Path.Combine(m.Groups[1].Value.Replace("\\\\", "\\"), "steamapps");
+                        if (Directory.Exists(p) && !libDirs.Contains(p, StringComparer.OrdinalIgnoreCase))
+                            libDirs.Add(p);
+                    }
+                }
+
+                foreach (string appsDir in libDirs)
+                {
+                    foreach (string acf in Directory.GetFiles(appsDir, "appmanifest_*.acf"))
+                    {
+                        try
+                        {
+                            string txt = File.ReadAllText(acf, Encoding.UTF8);
+                            string appId = Regex.Match(txt, "\"appid\"\\s+\"(\\d+)\"", RegexOptions.IgnoreCase).Groups[1].Value;
+                            string name = Regex.Match(txt, "\"name\"\\s+\"([^\"]+)\"", RegexOptions.IgnoreCase).Groups[1].Value;
+                            string sizeStr = Regex.Match(txt, "\"SizeOnDisk\"\\s+\"(\\d+)\"", RegexOptions.IgnoreCase).Groups[1].Value;
+                            if (String.IsNullOrEmpty(appId) || String.IsNullOrEmpty(name)) continue;
+                            if (name.IndexOf("Steamworks Common", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            if (name.IndexOf("Proton ", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            if (!seen.Add("steam:" + appId)) continue;
+                            long bytes = 0;
+                            long.TryParse(sizeStr, out bytes);
+                            found.Add(new Game
+                            {
+                                Key = "pc_steam:" + appId,
+                                Name = name,
+                                Platform = "PC",
+                                Family = "PC",
+                                Bytes = bytes,
+                                DirectLaunch = "steam://rungameid/" + appId,
+                                Launch = new List<FileEntry> { new FileEntry { Rel = "steam:" + appId, Bytes = bytes } }
+                            });
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // 2. Epic Games Store manifests
+        try
+        {
+            string epicDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Epic", "EpicGamesLauncher", "Data", "Manifests");
+            if (Directory.Exists(epicDir))
+            {
+                var ser = new JavaScriptSerializer();
+                foreach (string itemFile in Directory.GetFiles(epicDir, "*.item"))
+                {
+                    try
+                    {
+                        var d = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(itemFile, Encoding.UTF8));
+                        if (d == null) continue;
+                        string name = d.ContainsKey("DisplayName") ? Convert.ToString(d["DisplayName"]) : "";
+                        string loc = d.ContainsKey("InstallLocation") ? Convert.ToString(d["InstallLocation"]) : "";
+                        string exe = d.ContainsKey("LaunchExecutable") ? Convert.ToString(d["LaunchExecutable"]) : "";
+                        long bytes = d.ContainsKey("InstallSize") ? Convert.ToInt64(d["InstallSize"]) : 0;
+                        if (String.IsNullOrEmpty(name) || String.IsNullOrEmpty(loc) || String.IsNullOrEmpty(exe)) continue;
+                        string fullExe = Path.Combine(loc, exe);
+                        if (!File.Exists(fullExe) || !seen.Add("epic:" + name)) continue;
+                        found.Add(new Game
+                        {
+                            Key = "pc_epic:" + name.ToLowerInvariant(),
+                            Name = name,
+                            Platform = "PC",
+                            Family = "PC",
+                            Bytes = bytes,
+                            DirectLaunch = fullExe,
+                            Launch = new List<FileEntry> { new FileEntry { Rel = fullExe, Bytes = bytes } }
+                        });
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+
+        // 3. Xbox / PC Game Pass & C:\Games / D:\Games folders
+        try
+        {
+            foreach (DriveInfo drv in DriveInfo.GetDrives())
+            {
+                if (!drv.IsReady || drv.DriveType != DriveType.Fixed) continue;
+                foreach (string sub in new[] { "XboxGames", "Games" })
+                {
+                    string folder = Path.Combine(drv.RootDirectory.FullName, sub);
+                    if (!Directory.Exists(folder)) continue;
+                    foreach (string gameDir in Directory.GetDirectories(folder))
+                    {
+                        string gName = Path.GetFileName(gameDir);
+                        if (String.IsNullOrEmpty(gName) || !seen.Add("dir:" + gName.ToLowerInvariant())) continue;
+                        var exes = Directory.GetFiles(gameDir, "*.exe", SearchOption.AllDirectories)
+                            .Where(x => !Junk.IsMatch(Path.GetFileNameWithoutExtension(x)))
+                            .ToList();
+                        if (exes.Count == 0) continue;
+                        found.Add(new Game
+                        {
+                            Key = "pc_dir:" + gameDir.ToLowerInvariant(),
+                            Name = BoxArt.Title(gName),
+                            Platform = "PC",
+                            Family = "PC",
+                            Bytes = 0,
+                            DirectLaunch = exes[0],
+                            Launch = new List<FileEntry> { new FileEntry { Rel = exes[0], Bytes = 0 } }
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return found;
     }
 
     static string StripParts(string name)
@@ -870,6 +1078,20 @@ static class CoverCache
         using (var monoFont = new Font("Consolas", 13.5f, FontStyle.Bold))
             TextRenderer.DrawText(g, title ?? "", monoFont, new Rectangle(r.X + 10, r.Y + 28, r.Width - 20, r.Height - captionH - 36), Color.FromArgb(235, 245, 255), TextFormatFlags.WordBreak | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
     }
+
+    public static GraphicsPath RoundedPath(Rectangle r, int radius)
+    {
+        var path = new GraphicsPath();
+        int d = Math.Max(2, radius * 2);
+        if (r.Width < d) d = r.Width;
+        if (r.Height < d) d = r.Height;
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
 }
 
 static class SystemIcons
@@ -924,6 +1146,13 @@ static class SystemIcons
     static string SafeKey(string name)
     {
         return Regex.Replace((name ?? "default").ToLowerInvariant(), "[^a-z0-9]+", "_").Trim('_');
+    }
+
+    public static void ClearCustomBanner(string name)
+    {
+        if (String.IsNullOrEmpty(name)) return;
+        Mem.Remove("custom:" + name);
+        Mem.Remove(name);
     }
 
     public static Image GetCustomBanner(string name)
@@ -1048,6 +1277,8 @@ class PlayRecord
 {
     public double Minutes;
     public string LastPlayed = "";
+    public string Status = "";
+    public string Notes = "";
 }
 
 static class PlayStats
@@ -1058,6 +1289,48 @@ static class PlayStats
     static string StatsPath
     {
         get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SWBLauncher", "playtime.txt"); }
+    }
+
+    static readonly string[] SaveExts = new[] { ".srm", ".sav", ".eep", ".fla", ".sra", ".mpk", ".mcr", ".mcd" };
+
+    public static string GameSaveFolder(Game g)
+    {
+        using (MD5 md5 = MD5.Create())
+        {
+            string hash = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(KeyOf(g)))).Replace("-", "");
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SWBLauncher", "saves", hash);
+        }
+    }
+
+    public static void RestoreSavesToTemp(Game g, string tempDir)
+    {
+        try
+        {
+            string srcDir = GameSaveFolder(g);
+            if (!Directory.Exists(srcDir) || !Directory.Exists(tempDir)) return;
+            foreach (string f in Directory.GetFiles(srcDir))
+                File.Copy(f, Path.Combine(tempDir, Path.GetFileName(f)), true);
+        }
+        catch { }
+    }
+
+    public static void BackupSavesFromTemp(Game g, string tempDir)
+    {
+        try
+        {
+            if (!Directory.Exists(tempDir)) return;
+            string dstDir = GameSaveFolder(g);
+            foreach (string f in Directory.GetFiles(tempDir, "*.*", SearchOption.AllDirectories))
+            {
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                if (SaveExts.Contains(ext) || ext.StartsWith(".state"))
+                {
+                    Directory.CreateDirectory(dstDir);
+                    File.Copy(f, Path.Combine(dstDir, Path.GetFileName(f)), true);
+                }
+            }
+        }
+        catch { }
     }
 
     public static string KeyOf(Game g)
@@ -1079,7 +1352,13 @@ static class PlayStats
                 double mins;
                 if (!double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out mins))
                     mins = 0;
-                Records[parts[0]] = new PlayRecord { Minutes = mins, LastPlayed = parts[2].Trim() };
+                Records[parts[0]] = new PlayRecord
+                {
+                    Minutes = mins,
+                    LastPlayed = parts[2].Trim(),
+                    Status = parts.Length > 3 ? parts[3].Trim() : "",
+                    Notes = parts.Length > 4 ? parts[4].Replace("\\n", Environment.NewLine) : ""
+                };
             }
         }
         catch { }
@@ -1094,7 +1373,7 @@ static class PlayStats
             lock (Records)
             {
                 foreach (var kv in Records)
-                    lines.Add(kv.Key + "\t" + kv.Value.Minutes.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "\t" + (kv.Value.LastPlayed ?? ""));
+                    lines.Add(kv.Key + "\t" + kv.Value.Minutes.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "\t" + (kv.Value.LastPlayed ?? "") + "\t" + (kv.Value.Status ?? "") + "\t" + (kv.Value.Notes ?? "").Replace("\r", "").Replace("\n", "\\n"));
             }
             File.WriteAllLines(StatsPath, lines, Encoding.UTF8);
         }
@@ -1122,6 +1401,25 @@ static class PlayStats
             foreach (var r in Records.Values) sum += r.Minutes;
         }
         return sum;
+    }
+
+    public static void SetStatusAndNotes(Game g, string status, string notes)
+    {
+        if (g == null) return;
+        EnsureLoaded();
+        string k = KeyOf(g);
+        lock (Records)
+        {
+            PlayRecord r;
+            if (!Records.TryGetValue(k, out r))
+            {
+                r = new PlayRecord();
+                Records[k] = r;
+            }
+            r.Status = status ?? "";
+            r.Notes = notes ?? "";
+        }
+        Save();
     }
 
     public static string FormatMinutes(double mins)
@@ -1478,6 +1776,10 @@ class TileGrid : Panel
     public string Root = "";
     public string EmptyText = "";
     public Game Selected;
+    public List<Game> ArtPool = new List<Game>();
+    Image bgImage;
+    string bgKey = "";
+    readonly Random bgRng = new Random();
     Game hovered;
     Game hoveredDots;
     public event EventHandler Picked;
@@ -1485,9 +1787,12 @@ class TileGrid : Panel
     public event Action<Game> DownloadRequested;
     public event Action<Game> DownloadArtRequested;
     public event Action<Game> UploadArtRequested;
+    public event Action<Game> ToggleFavoriteRequested;
+    public event Action<Game> CollectionRequested;
     public event Action<Game> HideRequested;
     public event Action RestoreHiddenRequested;
     public Func<int> GetHiddenCount;
+    public Func<Game, bool> IsFavorite;
 
     public TileGrid()
     {
@@ -1502,16 +1807,66 @@ class TileGrid : Panel
         Show(list, false);
     }
 
+    void PickRandomBackground()
+    {
+        var pool = items.Where(g => !String.IsNullOrEmpty(g.Art)).ToList();
+        if (pool.Count == 0 && ArtPool != null)
+            pool = ArtPool.Where(g => !String.IsNullOrEmpty(g.Art)).ToList();
+        if (pool.Count == 0)
+        {
+            if (bgImage != null) { bgImage.Dispose(); bgImage = null; }
+            bgKey = "";
+            return;
+        }
+        Game pick = pool[bgRng.Next(pool.Count)];
+        if (pick.Art == bgKey && bgImage != null) return;
+        try
+        {
+            string full = Path.Combine(Root ?? "", pick.Art.Replace('/', '\\'));
+            if (!File.Exists(full)) return;
+            using (var ms = new MemoryStream(File.ReadAllBytes(full)))
+            using (Image raw = Image.FromStream(ms))
+            {
+                if (bgImage != null) bgImage.Dispose();
+                bgImage = new Bitmap(raw);
+                bgKey = pick.Art;
+            }
+        }
+        catch { }
+    }
+
     public void Show(List<Game> list, bool keepScroll)
     {
         Point saved = keepScroll ? new Point(-AutoScrollPosition.X, -AutoScrollPosition.Y) : new Point(0, 0);
         items = list ?? new List<Game>();
         hovered = null;
+        if (!keepScroll) PickRandomBackground();
         Arrange();
         if (keepScroll)
             AutoScrollPosition = saved;
         else
             AutoScrollPosition = new Point(0, 0);
+    }
+
+    public void MoveSelection(int dx, int dy)
+    {
+        if (items == null || items.Count == 0) return;
+        int idx = Selected != null ? items.IndexOf(Selected) : -1;
+        if (idx < 0) idx = 0;
+        else
+        {
+            int cols = Columns;
+            int next = idx + dx + dy * cols;
+            if (next >= 0 && next < items.Count) idx = next;
+        }
+        Selected = items[idx];
+        Rectangle r = TileRect(idx);
+        int scrollY = -AutoScrollPosition.Y;
+        if (r.Top < 0)
+            AutoScrollPosition = new Point(0, Math.Max(0, scrollY + r.Top - Gap));
+        else if (r.Bottom > ClientSize.Height)
+            AutoScrollPosition = new Point(0, scrollY + (r.Bottom - ClientSize.Height) + Gap);
+        Invalidate();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -1586,6 +1941,19 @@ class TileGrid : Panel
             if (UploadArtRequested != null) UploadArtRequested(g);
         };
         menu.Items.Add(uploadItem);
+        bool fav = IsFavorite != null && IsFavorite(g);
+        var favItem = new ToolStripMenuItem(fav ? "Remove from Favorites" : "Add to Favorites");
+        favItem.Click += delegate
+        {
+            if (ToggleFavoriteRequested != null) ToggleFavoriteRequested(g);
+        };
+        menu.Items.Add(favItem);
+        var colItem = new ToolStripMenuItem("Add to Collection...");
+        colItem.Click += delegate
+        {
+            if (CollectionRequested != null) CollectionRequested(g);
+        };
+        menu.Items.Add(colItem);
         var hideItem = new ToolStripMenuItem("Hide from library");
         hideItem.Click += delegate
         {
@@ -1662,6 +2030,22 @@ class TileGrid : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        if (bgImage != null && ClientSize.Width > 0 && ClientSize.Height > 0)
+        {
+            float scale = Math.Max(ClientSize.Width / (float)bgImage.Width, ClientSize.Height / (float)bgImage.Height);
+            float dw = bgImage.Width * scale;
+            float dh = bgImage.Height * scale;
+            float dx = (ClientSize.Width - dw) / 2f;
+            float dy = (ClientSize.Height - dh) / 2f;
+            var cm = new System.Drawing.Imaging.ColorMatrix();
+            cm.Matrix33 = 0.14f;
+            using (var ia = new System.Drawing.Imaging.ImageAttributes())
+            {
+                ia.SetColorMatrix(cm);
+                e.Graphics.InterpolationMode = InterpolationMode.Low;
+                e.Graphics.DrawImage(bgImage, new Rectangle((int)dx, (int)dy, (int)dw, (int)dh), 0, 0, bgImage.Width, bgImage.Height, GraphicsUnit.Pixel, ia);
+            }
+        }
         if (items.Count == 0)
         {
             TextRenderer.DrawText(e.Graphics, EmptyText, Font, new Point(Gap, Gap), Color.FromArgb(179, 179, 179));
@@ -1672,6 +2056,11 @@ class TileGrid : Panel
             Rectangle r = TileRect(i);
             if (!r.IntersectsWith(e.ClipRectangle)) continue;
             Game g = items[i];
+            var prevMode = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath clipPath = CoverCache.RoundedPath(r, 8))
+            {
+                e.Graphics.SetClip(clipPath);
             Image cover = CoverCache.Get(Root, g, W, H, Caption);
             if (cover != null) e.Graphics.DrawImage(cover, r);
             else
@@ -1702,6 +2091,11 @@ class TileGrid : Panel
                 ? g.Platform
                 : CoverCache.HumanSize(g.Bytes);
             TextRenderer.DrawText(e.Graphics, sub, Font, new Rectangle(r.X + 8, label.Bottom - 20, r.Width - 16, 16), Color.FromArgb(179, 179, 179), TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (!IsSystemTile(g) && IsFavorite != null && IsFavorite(g))
+            {
+                using (var sf = new Font("Segoe UI", 11f, FontStyle.Bold))
+                    TextRenderer.DrawText(e.Graphics, "★", sf, new Point(r.X + 6, r.Y + 24), Color.FromArgb(255, 195, 40), TextFormatFlags.NoPrefix);
+            }
             if (!IsSystemTile(g))
             {
                 Rectangle dr = DotsRect(r);
@@ -1713,12 +2107,19 @@ class TileGrid : Panel
                 using (var df = new Font("Segoe UI", 11f, FontStyle.Bold))
                     TextRenderer.DrawText(e.Graphics, "⋮", df, dr, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
-            if (Selected != null && Selected.Key == g.Key)
-                using (var pen = new Pen(Color.FromArgb(229, 9, 20), 3)) e.Graphics.DrawRectangle(pen, r.X + 1, r.Y + 1, r.Width - 3, r.Height - 3);
-            else if (hovered != null && hovered.Key == g.Key)
-                using (var pen = new Pen(Color.FromArgb(220, 255, 255, 255), 2)) e.Graphics.DrawRectangle(pen, r.X + 1, r.Y + 1, r.Width - 2, r.Height - 2);
-            else
-                using (var pen = new Pen(Color.FromArgb(42, 42, 42), 1)) e.Graphics.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+            }
+            e.Graphics.ResetClip();
+            Rectangle br = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
+            using (GraphicsPath bPath = CoverCache.RoundedPath(br, 8))
+            {
+                if (Selected != null && Selected.Key == g.Key)
+                    using (var pen = new Pen(Color.FromArgb(57, 255, 20), 2.5f)) e.Graphics.DrawPath(pen, bPath);
+                else if (hovered != null && hovered.Key == g.Key)
+                    using (var pen = new Pen(Color.FromArgb(220, 255, 255, 255), 2f)) e.Graphics.DrawPath(pen, bPath);
+                else
+                    using (var pen = new Pen(Color.FromArgb(38, 66, 44), 1f)) e.Graphics.DrawPath(pen, bPath);
+            }
+            e.Graphics.SmoothingMode = prevMode;
         }
     }
 }
@@ -1741,6 +2142,7 @@ class NetflixRowPanel : Panel
     public event Action<Game> GamePicked;
     public event Action<string> HeadingClicked;
     public event Action OrderChanged;
+    public event Action<string> BannerChangeRequested;
 
     public NetflixRowPanel(string category, string headingTarget, List<Game> items, Func<string> getRoot, Func<Game> getSelected)
     {
@@ -1782,6 +2184,25 @@ class NetflixRowPanel : Panel
     {
         int next = Math.Max(0, Math.Min(MaxScroll, scrollX + delta));
         if (next != scrollX) { scrollX = next; Invalidate(); }
+    }
+
+    public Game MoveSelection(int dx, Game current)
+    {
+        if (items == null || items.Count == 0) return null;
+        int idx = current != null ? items.IndexOf(current) : -1;
+        if (idx < 0) idx = 0;
+        else idx = Math.Max(0, Math.Min(items.Count - 1, idx + dx));
+        Game picked = items[idx];
+        Rectangle r = CardRect(idx);
+        if (r.Left < 24) ScrollBy(r.Left - 24);
+        else if (r.Right > ClientSize.Width - 24) ScrollBy(r.Right - (ClientSize.Width - 24));
+        Invalidate();
+        return picked;
+    }
+
+    public void ActivateItem(Game g)
+    {
+        if (g != null && GamePicked != null) GamePicked(g);
     }
 
     protected override void OnResize(EventArgs e)
@@ -1843,6 +2264,19 @@ class NetflixRowPanel : Panel
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Right)
+        {
+            Game rg = CardAt(e.Location);
+            if (rg != null && rg.Key != null && rg.Key.StartsWith("plat:", StringComparison.Ordinal))
+            {
+                var cm = new ContextMenuStrip { BackColor = Color.FromArgb(18, 24, 20), ForeColor = Color.White, ShowImageMargin = false };
+                var setBan = new ToolStripMenuItem("Set System Banner...");
+                setBan.Click += delegate { if (BannerChangeRequested != null) BannerChangeRequested(rg.Name); };
+                cm.Items.Add(setBan);
+                cm.Show(this, e.Location);
+            }
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         if (scrollX > 0 && LeftArrowRect.Contains(e.Location))
         {
@@ -1911,6 +2345,11 @@ class NetflixRowPanel : Panel
             Rectangle r = CardRect(i);
             if (r.Right < 0 || r.Left > ClientSize.Width) continue;
             Game g = items[i];
+            var prevMode = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath clipPath = CoverCache.RoundedPath(r, 8))
+            {
+                e.Graphics.SetClip(clipPath);
             Image customBanner = (g.Key != null && g.Key.StartsWith("plat:", StringComparison.Ordinal))
                 ? SystemIcons.GetCustomBanner(g.Name)
                 : null;
@@ -1953,12 +2392,19 @@ class NetflixRowPanel : Panel
                     TextRenderer.DrawText(e.Graphics, g.Platform ?? "", subFont, new Rectangle(r.X + 8, label.Bottom - 21, r.Width - 16, 16), Color.FromArgb(255, 195, 60), TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
 
-            if (sel != null && sel.Key == g.Key)
-                using (var pen = new Pen(Color.FromArgb(229, 9, 20), 3)) e.Graphics.DrawRectangle(pen, r.X + 1, r.Y + 1, r.Width - 3, r.Height - 3);
-            else if (hoveredGame != null && hoveredGame.Key == g.Key)
-                using (var pen = new Pen(Color.White, 2)) e.Graphics.DrawRectangle(pen, r.X + 1, r.Y + 1, r.Width - 2, r.Height - 2);
-            else
-                using (var pen = new Pen(Color.FromArgb(46, 46, 46), 1)) e.Graphics.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+            }
+            e.Graphics.ResetClip();
+            Rectangle br = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
+            using (GraphicsPath bPath = CoverCache.RoundedPath(br, 8))
+            {
+                if (sel != null && sel.Key == g.Key)
+                    using (var pen = new Pen(Color.FromArgb(57, 255, 20), 2.5f)) e.Graphics.DrawPath(pen, bPath);
+                else if (hoveredGame != null && hoveredGame.Key == g.Key)
+                    using (var pen = new Pen(Color.White, 2f)) e.Graphics.DrawPath(pen, bPath);
+                else
+                    using (var pen = new Pen(Color.FromArgb(38, 66, 44), 1f)) e.Graphics.DrawPath(pen, bPath);
+            }
+            e.Graphics.SmoothingMode = prevMode;
         }
 
         if (scrollX > 0)
@@ -2179,6 +2625,8 @@ class NetflixHeroPanel : Panel
 
 class NetflixHomePanel : Panel
 {
+    public Func<Dictionary<string, List<Game>>> GetCollections;
+    public Action<string> OnSetSystemBanner;
     readonly NetflixHeroPanel hero = new NetflixHeroPanel();
     readonly Splitter heroSplitter = new Splitter();
     readonly Panel rowsHost = new Panel();
@@ -2286,6 +2734,39 @@ class NetflixHomePanel : Panel
         hero.SetFeatured(Selected, samples, heroIndex, platformCards.Count);
     }
 
+    int activeRowIdx = 0;
+
+    List<NetflixRowPanel> GetRowsTopToBottom()
+    {
+        var list = new List<NetflixRowPanel>();
+        for (int i = rowsHost.Controls.Count - 1; i >= 0; i--)
+        {
+            var r = rowsHost.Controls[i] as NetflixRowPanel;
+            if (r != null) list.Add(r);
+        }
+        return list;
+    }
+
+    public void MoveSelection(int dx, int dy)
+    {
+        var rows = GetRowsTopToBottom();
+        if (rows.Count == 0) return;
+        activeRowIdx = Math.Max(0, Math.Min(rows.Count - 1, activeRowIdx + dy));
+        NetflixRowPanel row = rows[activeRowIdx];
+        Game next = row.MoveSelection(dx, Selected);
+        if (next != null) Selected = next;
+        rowsHost.ScrollControlIntoView(row);
+        RefreshRows();
+    }
+
+    public void ActivateSelection()
+    {
+        var rows = GetRowsTopToBottom();
+        if (rows.Count == 0 || Selected == null) return;
+        activeRowIdx = Math.Max(0, Math.Min(rows.Count - 1, activeRowIdx));
+        rows[activeRowIdx].ActivateItem(Selected);
+    }
+
     public void RefreshRows()
     {
         foreach (Control c in rowsHost.Controls) c.Invalidate();
@@ -2293,6 +2774,8 @@ class NetflixHomePanel : Panel
 
     public event Action<Game> RecentGameClicked;
     public event Action OpenFeedsClicked;
+
+    public Func<Game, bool> IsFavorite;
 
     public void ShowLibrary(List<Game> games)
     {
@@ -2395,6 +2878,10 @@ class NetflixHomePanel : Panel
                     customOrder[famKey] = rowItems.Select(p => p.Name).ToList();
                     SaveOrder();
                 };
+                row.BannerChangeRequested += delegate(string platName)
+                {
+                    if (OnSetSystemBanner != null) OnSetSystemBanner(platName);
+                };
                 rowsHost.Controls.Add(row);
             }
         }
@@ -2419,6 +2906,39 @@ class NetflixHomePanel : Panel
                 if (PlatformSelected != null) PlatformSelected("All games");
             };
             rowsHost.Controls.Add(recRow);
+        }
+
+        // 3a. Custom Collections rows
+        if (GetCollections != null)
+        {
+            var cols = GetCollections();
+            foreach (var kv in cols)
+            {
+                if (kv.Value == null || kv.Value.Count == 0) continue;
+                string colName = kv.Key;
+                var cRow = new NetflixRowPanel("📁 " + colName.ToUpperInvariant() + "  (" + kv.Value.Count + ")", "col:" + colName, kv.Value, delegate { return Root; }, delegate { return Selected; });
+                cRow.Dock = DockStyle.Top;
+                cRow.GamePicked += delegate(Game g) { if (RecentGameClicked != null) RecentGameClicked(g); };
+                cRow.HeadingClicked += delegate { if (PlatformSelected != null) PlatformSelected("col:" + colName); };
+                rowsHost.Controls.Add(cRow);
+            }
+        }
+
+        // 3b. FAVORITES row
+        var favGames = IsFavorite != null ? all.Where(g => IsFavorite(g)).OrderBy(g => g.Name).ToList() : new List<Game>();
+        if (favGames.Count > 0)
+        {
+            var favRow = new NetflixRowPanel("★ FAVORITES  (" + favGames.Count + ")", "All games", favGames, delegate { return Root; }, delegate { return Selected; });
+            favRow.Dock = DockStyle.Top;
+            favRow.GamePicked += delegate(Game g)
+            {
+                if (RecentGameClicked != null) RecentGameClicked(g);
+            };
+            favRow.HeadingClicked += delegate
+            {
+                if (PlatformSelected != null) PlatformSelected("All games");
+            };
+            rowsHost.Controls.Add(favRow);
         }
 
         // 4. Top of Home: CONTINUE PLAYING row
@@ -2478,9 +2998,8 @@ class NetflixHomePanel : Panel
         {
             Text = "View all  ›",
             Width = 100, Height = 24,
-            Left = Math.Max(320, homeFeedsHost.ClientSize.Width - 124),
+            Left = 300,
             Top = 12,
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(134, 179, 146),
             TextAlign = ContentAlignment.MiddleRight,
@@ -2488,14 +3007,52 @@ class NetflixHomePanel : Panel
         };
         viewAllFeeds.Click += delegate { if (OpenFeedsClicked != null) OpenFeedsClicked(); };
 
+        int feedOffset = 0;
+        var feedPrevBtn = new Button
+        {
+            Text = "‹",
+            Left = 24, Top = 42, Width = 28, Height = 108,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(18, 25, 20),
+            ForeColor = Color.FromArgb(57, 255, 20),
+            Font = new Font("Consolas", 14f, FontStyle.Bold),
+            Cursor = Cursors.Hand,
+            Visible = false
+        };
+        feedPrevBtn.FlatAppearance.BorderColor = Color.FromArgb(38, 66, 44);
+
+        var feedNextBtn = new Button
+        {
+            Text = "›",
+            Left = 400, Top = 42, Width = 28, Height = 108,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(18, 25, 20),
+            ForeColor = Color.FromArgb(57, 255, 20),
+            Font = new Font("Consolas", 14f, FontStyle.Bold),
+            Cursor = Cursors.Hand,
+            Visible = false
+        };
+        feedNextBtn.FlatAppearance.BorderColor = Color.FromArgb(38, 66, 44);
+
         var feedsStrip = new Panel
         {
-            Left = 24, Top = 42,
-            Width = Math.Max(420, homeFeedsHost.ClientSize.Width - 48),
+            Left = 58, Top = 42,
+            Width = 340,
             Height = 114,
-            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             BackColor = Color.FromArgb(11, 14, 12)
         };
+        Action positionFeedControls = delegate
+        {
+            int w = homeFeedsHost.ClientSize.Width;
+            viewAllFeeds.Left = Math.Max(300, w - 124);
+            feedPrevBtn.Left = 24;
+            feedNextBtn.Left = Math.Max(260, w - 52);
+            feedsStrip.Left = 58;
+            feedsStrip.Width = Math.Max(200, w - 116);
+            feedPrevBtn.BringToFront();
+            feedNextBtn.BringToFront();
+        };
+        homeFeedsHost.Resize += delegate { positionFeedControls(); };
         var feedsLoadingLbl = new Label
         {
             Text = "Loading latest Steam releases & gaming news...",
@@ -2504,11 +3061,29 @@ class NetflixHomePanel : Panel
             ForeColor = Color.FromArgb(134, 179, 146)
         };
         feedsStrip.Controls.Add(feedsLoadingLbl);
-        homeFeedsHost.Controls.AddRange(new Control[] { feedsHead, liveBadge, viewAllFeeds, feedsStrip });
+        homeFeedsHost.Controls.AddRange(new Control[] { feedsHead, liveBadge, viewAllFeeds, feedPrevBtn, feedsStrip, feedNextBtn });
+        positionFeedControls();
         rowsHost.Controls.Add(homeFeedsHost);
 
         Action<List<FeedItem>> layoutFeedCards = null;
         List<FeedItem> loadedFeedItems = new List<FeedItem>();
+        feedPrevBtn.Click += delegate
+        {
+            if (loadedFeedItems.Count == 0) return;
+            feedOffset = Math.Max(0, feedOffset - 1);
+            layoutFeedCards(loadedFeedItems);
+        };
+        feedNextBtn.Click += delegate
+        {
+            if (loadedFeedItems.Count == 0) return;
+            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 240));
+            if (feedOffset + cols < loadedFeedItems.Count)
+            {
+                feedOffset++;
+                layoutFeedCards(loadedFeedItems);
+            }
+        };
+
         layoutFeedCards = delegate(List<FeedItem> items)
         {
             if (feedsStrip.IsDisposed) return;
@@ -2521,6 +3096,8 @@ class NetflixHomePanel : Panel
             }
             if (items == null || items.Count == 0)
             {
+                feedPrevBtn.Visible = false;
+                feedNextBtn.Visible = false;
                 feedsStrip.Controls.Add(new Label
                 {
                     Text = "No feed items available right now. Click View all to refresh.",
@@ -2531,13 +3108,17 @@ class NetflixHomePanel : Panel
                 feedsStrip.ResumeLayout(true);
                 return;
             }
-            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 250));
+            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 240));
+            if (feedOffset > Math.Max(0, items.Count - cols)) feedOffset = Math.Max(0, items.Count - cols);
+            feedPrevBtn.Visible = feedOffset > 0;
+            feedNextBtn.Visible = feedOffset + cols < items.Count;
+
             int gap = 12;
-            int cardW = Math.Max(180, (feedsStrip.ClientSize.Width - gap * (cols - 1)) / cols);
-            int count = Math.Min(cols, items.Count);
+            int cardW = Math.Max(170, (feedsStrip.ClientSize.Width - gap * (cols - 1)) / cols);
+            int count = Math.Min(cols, items.Count - feedOffset);
             for (int fi = 0; fi < count; fi++)
             {
-                FeedItem fItem = items[fi];
+                FeedItem fItem = items[feedOffset + fi];
                 bool isHover = false;
                 bool isSteam = fItem.Source.Contains("STEAM");
                 Color accentCol = isSteam ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0);
@@ -2548,17 +3129,37 @@ class NetflixHomePanel : Panel
                     BackColor = Color.FromArgb(18, 25, 20),
                     Cursor = Cursors.Hand
                 };
+                fc.Region = new Region(CoverCache.RoundedPath(new Rectangle(0, 0, fc.Width, fc.Height), 8));
                 fc.Paint += delegate(object ps, PaintEventArgs pe)
                 {
+                    pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                     using (var topBar = new SolidBrush(accentCol))
                         pe.Graphics.FillRectangle(topBar, 0, 0, fc.Width, 3);
+                    using (var bPath = CoverCache.RoundedPath(new Rectangle(0, 0, fc.Width - 1, fc.Height - 1), 8))
                     using (var pen = new Pen(isHover ? accentCol : Color.FromArgb(38, 66, 44), isHover ? 1.5f : 1f))
-                        pe.Graphics.DrawRectangle(pen, 0, 0, fc.Width - 1, fc.Height - 1);
+                        pe.Graphics.DrawPath(pen, bPath);
                 };
+
+                bool hasImg = !String.IsNullOrEmpty(fItem.ImageUrl);
+                int txLeft = hasImg ? 98 : 12;
+                int txW = Math.Max(80, cardW - txLeft - 10);
+                PictureBox fPic = null;
+                if (hasImg)
+                {
+                    fPic = new PictureBox
+                    {
+                        Left = 10, Top = 12, Width = 80, Height = 84,
+                        BackColor = Color.FromArgb(11, 14, 12),
+                        SizeMode = PictureBoxSizeMode.Zoom,
+                        Cursor = Cursors.Hand
+                    };
+                    FeedsPanel.LoadImageAsync(fItem.ImageUrl, fPic);
+                    fc.Controls.Add(fPic);
+                }
 
                 var sLbl = new Label
                 {
-                    Left = 12, Top = 10, Width = cardW - 24, Height = 16,
+                    Left = txLeft, Top = 10, Width = txW, Height = 16,
                     Font = new Font("Consolas", 7.8f, FontStyle.Bold),
                     ForeColor = accentCol,
                     Text = fItem.Source,
@@ -2566,15 +3167,15 @@ class NetflixHomePanel : Panel
                 };
                 var tLbl = new Label
                 {
-                    Left = 12, Top = 30, Width = cardW - 24, Height = 44,
-                    Font = new Font("Segoe UI", 9.8f, FontStyle.Bold),
+                    Left = txLeft, Top = 30, Width = txW, Height = 44,
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                     ForeColor = Color.White,
                     Text = fItem.Title,
                     Cursor = Cursors.Hand
                 };
                 var dLbl = new Label
                 {
-                    Left = 12, Top = 80, Width = cardW - 24, Height = 18,
+                    Left = txLeft, Top = 80, Width = txW, Height = 18,
                     Font = new Font("Segoe UI", 8.2f),
                     ForeColor = Color.FromArgb(134, 179, 146),
                     Text = (String.IsNullOrEmpty(fItem.Date) ? "Latest" : fItem.Date) + "  •  Read more ›",
@@ -2588,7 +3189,8 @@ class NetflixHomePanel : Panel
                     try { Process.Start(new ProcessStartInfo { FileName = fItem.Url, UseShellExecute = true }); }
                     catch { }
                 };
-                foreach (Control c in new Control[] { fc, sLbl, tLbl, dLbl })
+                var ctrls = fPic != null ? new Control[] { fc, fPic, sLbl, tLbl, dLbl } : new Control[] { fc, sLbl, tLbl, dLbl };
+                foreach (Control c in ctrls)
                 {
                     c.MouseEnter += enter;
                     c.MouseLeave += leave;
@@ -2649,6 +3251,7 @@ static class Emulators
     public static string RetroArchPath = "";
     public static string CoresPath = "";
     public static bool MesenInitDone = false;
+    public static bool EmuPackInitDone = false;
     public static string MesenVersion = "";
     // Optional per-platform override: platform → full exe path (standalone)
     public static readonly Dictionary<string, string> Standalone = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -2677,6 +3280,8 @@ static class Emulators
                     CoresPath = line.Substring(6).Trim();
                 else if (line.StartsWith("mesen_ver=", StringComparison.OrdinalIgnoreCase))
                     MesenVersion = line.Substring(10).Trim();
+                else if (line.StartsWith("emupack_init=", StringComparison.OrdinalIgnoreCase))
+                    EmuPackInitDone = line.Substring(13).Trim() == "1";
                 else if (line.StartsWith("mesen_init=", StringComparison.OrdinalIgnoreCase))
                     MesenInitDone = line.Substring(11).Trim() == "1";
                 else if (line.StartsWith("standalone:", StringComparison.OrdinalIgnoreCase))
@@ -2699,6 +3304,7 @@ static class Emulators
         lines.Add("retroarch=" + (RetroArchPath ?? ""));
         lines.Add("cores=" + (CoresPath ?? ""));
         lines.Add("mesen_init=" + (MesenInitDone ? "1" : "0"));
+        lines.Add("emupack_init=" + (EmuPackInitDone ? "1" : "0"));
         lines.Add("mesen_ver=" + (MesenVersion ?? ""));
         foreach (var kv in Standalone)
             if (!String.IsNullOrEmpty(kv.Value))
@@ -2729,12 +3335,22 @@ static class Emulators
         }
 
         // Bundled standalone emulators next to the launcher
-        string mesen = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "Mesen", "Mesen.exe");
+        string emuRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators");
+        string mesen = Path.Combine(emuRoot, "Mesen", "Mesen.exe");
         if (File.Exists(mesen))
         {
-            Standalone["NES"] = mesen;
-            Standalone["nes"] = mesen;
+            foreach (string sys in new[] { "NES", "Game Boy", "Game Boy Color", "Game Boy Advance", "PC Engine" })
+            {
+                Standalone[sys] = mesen;
+                Standalone[sys.ToLowerInvariant()] = mesen;
+            }
         }
+        RegisterBundled(emuRoot, "RMG", "RMG.exe", new[] { "Nintendo 64" });
+        RegisterBundled(emuRoot, "melonDS", "melonDS.exe", new[] { "Nintendo DS" });
+        RegisterBundled(emuRoot, "DuckStation", "duckstation-qt-x64-ReleaseLTCG.exe", new[] { "PlayStation", "PS1", "PSX" });
+        RegisterBundled(emuRoot, "Flycast", "flycast.exe", new[] { "Dreamcast" });
+        RegisterBundled(emuRoot, "Stella", "Stella.exe", new[] { "Atari 2600" });
+        RegisterBundled(emuRoot, "PCSX2", "pcsx2-qt.exe", new[] { "PlayStation 2", "PS2" });
         string snes9x = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "Snes9x", "snes9x-x64.exe");
         if (!File.Exists(snes9x))
             snes9x = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "Snes9x", "snes9x.exe");
@@ -2851,7 +3467,7 @@ static class Emulators
         }
     }
 
-    static void ExtractZip(string zipPath, string extractDir)
+    public static void ExtractZip(string zipPath, string extractDir)
     {
         Directory.CreateDirectory(extractDir);
         string psCommand =
@@ -2878,7 +3494,55 @@ static class Emulators
             string err = p.StandardError.ReadToEnd();
             p.WaitForExit(120000);
             if (p.ExitCode != 0)
-                throw new IOException("Could not extract Mesen archive: " + (String.IsNullOrWhiteSpace(err) ? ("exit code " + p.ExitCode) : err.Trim()));
+                throw new IOException("Could not extract archive: " + (String.IsNullOrWhiteSpace(err) ? ("exit code " + p.ExitCode) : err.Trim()));
+        }
+    }
+
+    public static bool TryExtractAnyArchive(string archivePath, string extractDir)
+    {
+        string ext = Path.GetExtension(archivePath).TrimStart('.').ToLowerInvariant();
+        if (ext == "zip")
+        {
+            ExtractZip(archivePath, extractDir);
+            return true;
+        }
+        string[] sevenZPaths = new[]
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "7z", "7za.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "7-Zip", "7z.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "7-Zip", "7z.exe")
+        };
+        string sevenZ = sevenZPaths.FirstOrDefault(p => !String.IsNullOrEmpty(p) && File.Exists(p));
+        if (sevenZ == null)
+        {
+            try
+            {
+                string local7z = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "7z", "7za.exe");
+                Directory.CreateDirectory(Path.GetDirectoryName(local7z));
+                var req = (HttpWebRequest)WebRequest.Create("https://www.7-zip.org/a/7zr.exe");
+                req.UserAgent = "SWBLauncher/1.0";
+                req.Timeout = 20000;
+                using (var resp = req.GetResponse())
+                using (var s = resp.GetResponseStream())
+                using (var fs = new FileStream(local7z, FileMode.Create, FileAccess.Write))
+                    s.CopyTo(fs);
+                if (File.Exists(local7z)) sevenZ = local7z;
+            }
+            catch { }
+        }
+        if (sevenZ == null) return false;
+        Directory.CreateDirectory(extractDir);
+        var psi = new ProcessStartInfo
+        {
+            FileName = sevenZ,
+            Arguments = "x -y -o\"" + extractDir + "\" \"" + archivePath + "\"",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using (var p = Process.Start(psi))
+        {
+            p.WaitForExit(180000);
+            return p.ExitCode == 0;
         }
     }
 
@@ -2966,6 +3630,149 @@ static class Emulators
         return String.Equals(platform, "PC", StringComparison.OrdinalIgnoreCase);
     }
 
+    static void RegisterBundled(string emuRoot, string folder, string exeName, string[] platforms)
+    {
+        string dir = Path.Combine(emuRoot, folder);
+        if (!Directory.Exists(dir)) return;
+        string exe = Path.Combine(dir, exeName);
+        if (!File.Exists(exe))
+        {
+            string[] found = Directory.GetFiles(dir, "*.exe", SearchOption.TopDirectoryOnly);
+            if (found.Length > 0) exe = found[0];
+        }
+        if (!File.Exists(exe)) return;
+        foreach (string sys in platforms)
+        {
+            Standalone[sys] = exe;
+            Standalone[sys.ToLowerInvariant()] = exe;
+        }
+    }
+
+    public static void DownloadGitHubEmulatorPack(Action<int, string> progress, Func<bool> isCancelled)
+    {
+        var specs = new[]
+        {
+            new[] { "Mesen (NES/GB/GBA/PCE)", "nesdev-org/MesenCE", "_Windows.zip", "Mesen", "Mesen.exe", "NES|Game Boy|Game Boy Color|Game Boy Advance|PC Engine" },
+            new[] { "RMG (Nintendo 64)", "Rosalie241/RMG", "Windows64", "RMG", "RMG.exe", "Nintendo 64" },
+            new[] { "melonDS (Nintendo DS)", "melonDS-emu/melonDS", "windows-x86_64.zip", "melonDS", "melonDS.exe", "Nintendo DS" },
+            new[] { "DuckStation (PlayStation)", "stenzek/duckstation", "windows-x64-release.zip", "DuckStation", "duckstation-qt-x64-ReleaseLTCG.exe", "PlayStation|PS1|PSX" },
+            new[] { "Flycast (Dreamcast)", "flyinghead/flycast", "win64", "Flycast", "flycast.exe", "Dreamcast" },
+            new[] { "Stella (Atari 2600)", "stella-emu/stella", "windows", "Stella", "Stella.exe", "Atari 2600" },
+            new[] { "PCSX2 (PlayStation 2)", "PCSX2/pcsx2", "windows-x64-Qt.7z", "PCSX2", "pcsx2-qt.exe", "PlayStation 2|PS2" }
+        };
+
+        string emuRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators");
+        for (int i = 0; i < specs.Length; i++)
+        {
+            if (isCancelled != null && isCancelled()) throw new OperationCanceledException("Setup canceled.");
+            string label = specs[i][0];
+            string repo = specs[i][1];
+            string assetMatch = specs[i][2];
+            string folderName = specs[i][3];
+            string exeName = specs[i][4];
+            string[] plats = specs[i][5].Split('|');
+
+            string destDir = Path.Combine(emuRoot, folderName);
+            string destExe = Path.Combine(destDir, exeName);
+            int basePct = (i * 100) / specs.Length;
+            if (File.Exists(destExe))
+            {
+                RegisterBundled(emuRoot, folderName, exeName, plats);
+                continue;
+            }
+
+            if (progress != null) progress(basePct, "Checking " + label + "...");
+            string dlUrl = null;
+            try
+            {
+                string reqUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
+                var req = (HttpWebRequest)WebRequest.Create(reqUrl);
+                req.UserAgent = "SWBLauncher/1.0";
+                req.Accept = "application/vnd.github.v3+json";
+                req.Timeout = 15000;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var stream = resp.GetResponseStream())
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                    object assetsObj;
+                    if (data != null && data.TryGetValue("assets", out assetsObj) && assetsObj is System.Collections.IEnumerable)
+                    {
+                        foreach (object entry in (System.Collections.IEnumerable)assetsObj)
+                        {
+                            var asset = entry as Dictionary<string, object>;
+                            if (asset == null) continue;
+                            string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"]) : "";
+                            string u = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"]) : "";
+                            if ((name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase)) &&
+                                name.IndexOf(assetMatch, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                name.IndexOf("Windows_7", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                !String.IsNullOrEmpty(u))
+                            {
+                                dlUrl = u;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (String.IsNullOrEmpty(dlUrl))
+            {
+                if (folderName == "Mesen") dlUrl = MesenFallbackUrl;
+                else continue;
+            }
+
+            string dlExt = dlUrl.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ? ".7z" : ".zip";
+            string tempZip = Path.Combine(Path.GetTempPath(), "swb_emu_" + folderName + "_" + Guid.NewGuid().ToString("N") + dlExt);
+            string tempExt = Path.Combine(Path.GetTempPath(), "swb_emu_ext_" + folderName + "_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                if (progress != null) progress(basePct + 3, "Downloading " + label + "...");
+                var req = (HttpWebRequest)WebRequest.Create(dlUrl);
+                req.UserAgent = "SWBLauncher/1.0";
+                req.AllowAutoRedirect = true;
+                req.Timeout = 30000;
+                req.ReadWriteTimeout = 60000;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var input = resp.GetResponseStream())
+                using (var output = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buf = new byte[65536];
+                    int read;
+                    while ((read = input.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        if (isCancelled != null && isCancelled()) throw new OperationCanceledException("Setup canceled.");
+                        output.Write(buf, 0, read);
+                    }
+                }
+                if (progress != null) progress(basePct + 10, "Installing " + label + "...");
+                TryExtractAnyArchive(tempZip, tempExt);
+
+                string[] exes = Directory.GetFiles(tempExt, exeName, SearchOption.AllDirectories);
+                if (exes.Length == 0) exes = Directory.GetFiles(tempExt, "*.exe", SearchOption.AllDirectories);
+                if (exes.Length > 0)
+                {
+                    CopyDirectory(Path.GetDirectoryName(exes[0]), destDir);
+                    RegisterBundled(emuRoot, folderName, exeName, plats);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+            finally
+            {
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                try { if (Directory.Exists(tempExt)) Directory.Delete(tempExt, true); } catch { }
+            }
+        }
+        MesenInitDone = true;
+        EmuPackInitDone = true;
+        Save();
+        if (progress != null) progress(100, "All emulators ready.");
+    }
+
     static bool IsBlastEmPlatform(string platform)
     {
         if (String.IsNullOrEmpty(platform)) return false;
@@ -3011,10 +3818,16 @@ static class Emulators
         {
             try
             {
+                string exeBase = Path.GetFileName(standalone).ToLowerInvariant();
+                string args = "\"" + romPath + "\"";
+                if (exeBase.Contains("mesen")) args = "--fullscreen " + args;
+                else if (exeBase == "rmg.exe") args = "-f " + args;
+                else if (exeBase.Contains("snes9x")) args = "-fullscreen " + args;
+                else if (exeBase.Contains("duckstation")) args = "-fullscreen " + args;
                 launched = Process.Start(new ProcessStartInfo
                 {
                     FileName = standalone,
-                    Arguments = "\"" + romPath + "\"",
+                    Arguments = args,
                     WorkingDirectory = Path.GetDirectoryName(standalone),
                     UseShellExecute = true
                 });
@@ -3061,7 +3874,7 @@ static class Emulators
             launched = Process.Start(new ProcessStartInfo
             {
                 FileName = RetroArchPath,
-                Arguments = "-L \"" + corePath + "\" \"" + romPath + "\"",
+                Arguments = "-f -L \"" + corePath + "\" \"" + romPath + "\"",
                 WorkingDirectory = Path.GetDirectoryName(RetroArchPath),
                 UseShellExecute = true
             });
@@ -3078,10 +3891,77 @@ class FeedItem
     public string Summary = "";
     public string Date = "";
     public string Url = "";
+    public string ImageUrl = "";
 }
 
 class FeedsPanel : Panel
 {
+    static readonly Dictionary<string, Image> FeedImgCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+
+    static string FeedCachePath(string url)
+    {
+        using (MD5 md5 = MD5.Create())
+        {
+            string h = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(url))).Replace("-", "");
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SWBLauncher", "feed_cache", h + ".img");
+        }
+    }
+
+    public static void LoadImageAsync(string url, PictureBox target)
+    {
+        if (String.IsNullOrEmpty(url) || target == null) return;
+        Image cached;
+        lock (FeedImgCache)
+        {
+            if (FeedImgCache.TryGetValue(url, out cached))
+            {
+                if (cached != null && !target.IsDisposed) target.Image = cached;
+                return;
+            }
+        }
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                string disk = FeedCachePath(url);
+                byte[] bytes = null;
+                if (File.Exists(disk))
+                {
+                    bytes = File.ReadAllBytes(disk);
+                }
+                else
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(url);
+                    req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+                    req.Timeout = 12000;
+                    req.AllowAutoRedirect = true;
+                    using (var resp = req.GetResponse())
+                    using (var s = resp.GetResponseStream())
+                    using (var ms = new MemoryStream())
+                    {
+                        s.CopyTo(ms);
+                        bytes = ms.ToArray();
+                    }
+                    if (bytes != null && bytes.Length >= 100)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(disk));
+                        File.WriteAllBytes(disk, bytes);
+                    }
+                }
+                if (bytes == null || bytes.Length < 100) return;
+                using (var imgStream = new MemoryStream(bytes))
+                {
+                    Image loaded = Image.FromStream(imgStream);
+                    Image copy = new Bitmap(loaded);
+                    lock (FeedImgCache) { FeedImgCache[url] = copy; }
+                    if (!target.IsDisposed && target.IsHandleCreated)
+                        target.BeginInvoke((Action)delegate { if (!target.IsDisposed) target.Image = copy; });
+                }
+            }
+            catch { }
+        });
+    }
+
     readonly Panel header = new Panel();
     readonly Panel listHost = new Panel();
     readonly Button refreshBtn = new Button();
@@ -3203,8 +4083,11 @@ class FeedsPanel : Panel
                 string link = CleanXmlText(Regex.Match(block, @"<link>(.*?)</link>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value);
                 string desc = CleanXmlText(Regex.Match(block, @"<description>(.*?)</description>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value);
                 string pub = CleanXmlText(Regex.Match(block, @"<pubDate>(.*?)</pubDate>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value);
+                string imgUrl = "";
+                Match im = Regex.Match(block, @"(?:url|src)\s*=\s*[""'](https?://[^""']+\.(?:jpg|jpeg|png|webp)(?:\?[^""']*)?)[""']", RegexOptions.IgnoreCase);
+                if (im.Success) imgUrl = WebUtility.HtmlDecode(im.Groups[1].Value);
                 if (!String.IsNullOrEmpty(title) && !String.IsNullOrEmpty(link))
-                    list.Add(new FeedItem { Source = sourceName, Title = title, Summary = desc, Date = pub, Url = link });
+                    list.Add(new FeedItem { Source = sourceName, Title = title, Summary = desc, Date = pub, Url = link, ImageUrl = imgUrl });
             }
         }
         catch { }
@@ -3236,13 +4119,17 @@ class FeedsPanel : Panel
                     long finalPrice = item.ContainsKey("final_price") ? Convert.ToInt64(item["final_price"]) : 0;
                     string priceText = finalPrice == 0 ? "Free / Coming Soon" : String.Format("${0:0.00}", finalPrice / 100.0);
                     if (disc > 0) priceText += " (-" + disc + "%)";
+                    string img = item.ContainsKey("header_image") ? Convert.ToString(item["header_image"]) : "";
+                    if (String.IsNullOrEmpty(img))
+                        img = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + id + "/header.jpg";
                     list.Add(new FeedItem
                     {
                         Source = "STEAM FEATURED",
                         Title = name,
                         Summary = "Featured on Steam Store  •  " + priceText,
                         Date = "Featured",
-                        Url = "https://store.steampowered.com/app/" + id + "/"
+                        Url = "https://store.steampowered.com/app/" + id + "/",
+                        ImageUrl = img
                     });
                 }
             }
@@ -3295,7 +4182,8 @@ class FeedsPanel : Panel
                     Title = nTitle,
                     Summary = String.IsNullOrEmpty(nDesc) ? "View patch notes on Steam." : nDesc,
                     Date = dt.ToString("yyyy-MM-dd"),
-                    Url = String.IsNullOrEmpty(nUrl) ? ("https://store.steampowered.com/news/app/" + appId) : nUrl
+                    Url = String.IsNullOrEmpty(nUrl) ? ("https://store.steampowered.com/news/app/" + appId) : nUrl,
+                    ImageUrl = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + appId + "/header.jpg"
                 };
             }
         }
@@ -3364,9 +4252,9 @@ class FeedsPanel : Panel
             var card = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 88,
+                Height = 104,
                 BackColor = Color.FromArgb(18, 24, 20),
-                Padding = new Padding(12),
+                Padding = new Padding(10),
                 Cursor = Cursors.Hand
             };
             var spacer = new Panel { Dock = DockStyle.Top, Height = 10, BackColor = Color.FromArgb(11, 14, 12) };
@@ -3379,9 +4267,24 @@ class FeedsPanel : Panel
                     pe.Graphics.FillRectangle(bar, 0, 0, 4, card.Height);
             };
 
+            bool hasImg = !String.IsNullOrEmpty(item.ImageUrl);
+            int textLeft = hasImg ? 182 : 14;
+            PictureBox pic = null;
+            if (hasImg)
+            {
+                pic = new PictureBox
+                {
+                    Left = 12, Top = 10, Width = 158, Height = 84,
+                    BackColor = Color.FromArgb(11, 14, 12),
+                    SizeMode = PictureBoxSizeMode.Zoom,
+                    Cursor = Cursors.Hand
+                };
+                LoadImageAsync(item.ImageUrl, pic);
+            }
+
             var srcLbl = new Label
             {
-                Left = 14, Top = 8, Width = 620, Height = 16,
+                Left = textLeft, Top = 10, Width = 620, Height = 16,
                 Font = new Font("Consolas", 8f, FontStyle.Bold),
                 ForeColor = item.Source.Contains("STEAM") || item.Source.Contains("PC UPDATE") ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0),
                 Text = item.Source + (String.IsNullOrEmpty(item.Date) ? "" : ("   •   " + item.Date)),
@@ -3389,7 +4292,8 @@ class FeedsPanel : Panel
             };
             var titleLbl = new Label
             {
-                Left = 14, Top = 26, Width = 860, Height = 22,
+                Left = textLeft, Top = 28, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 24,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 Font = new Font("Consolas", 11f, FontStyle.Bold),
                 ForeColor = Color.White,
                 Text = item.Title,
@@ -3397,7 +4301,8 @@ class FeedsPanel : Panel
             };
             var sumLbl = new Label
             {
-                Left = 14, Top = 50, Width = 860, Height = 30,
+                Left = textLeft, Top = 54, Width = Math.Max(300, listHost.ClientSize.Width - textLeft - 48), Height = 40,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 Font = new Font("Segoe UI", 9f),
                 ForeColor = Color.FromArgb(170, 200, 180),
                 Text = item.Summary,
@@ -3413,6 +4318,11 @@ class FeedsPanel : Panel
             srcLbl.Click += openUrl;
             titleLbl.Click += openUrl;
             sumLbl.Click += openUrl;
+            if (pic != null)
+            {
+                pic.Click += openUrl;
+                card.Controls.Add(pic);
+            }
 
             card.Controls.AddRange(new Control[] { srcLbl, titleLbl, sumLbl });
             listHost.Controls.Add(spacer);
@@ -3437,9 +4347,9 @@ class FeedsPanel : Panel
         w.DoWork += delegate(object s, DoWorkEventArgs e)
         {
             var all = new List<FeedItem>();
-            all.AddRange(FetchSteamFeatured().Take(4));
-            all.AddRange(FetchRss("https://www.nintendolife.com/feeds/latest", "NINTENDO LIFE", 3));
-            all.AddRange(FetchRss("https://www.gematsu.com/feed", "GEMATSU", 3));
+            all.AddRange(FetchSteamFeatured().Take(6));
+            all.AddRange(FetchRss("https://www.nintendolife.com/feeds/latest", "NINTENDO LIFE", 4));
+            all.AddRange(FetchRss("https://www.gematsu.com/feed", "GEMATSU", 4));
             e.Result = all;
         };
         w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
@@ -3485,12 +4395,170 @@ class FeedsPanel : Panel
     }
 }
 
+static class XboxController
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XInputGamepad
+    {
+        public ushort wButtons;
+        public byte bLeftTrigger;
+        public byte bRightTrigger;
+        public short sThumbLX;
+        public short sThumbLY;
+        public short sThumbRX;
+        public short sThumbRY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XInputState
+    {
+        public uint dwPacketNumber;
+        public XInputGamepad Gamepad;
+    }
+
+    [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
+    static extern int XInputGetState14(int dwUserIndex, ref XInputState pState);
+
+    [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
+    static extern int XInputGetState910(int dwUserIndex, ref XInputState pState);
+
+    static int useDll = 0; // 0 = auto, 1 = 1_4, 2 = 9_1_0, -1 = unavailable
+
+    public static bool TryGetState(out XInputState state)
+    {
+        state = new XInputState();
+        if (useDll == -1) return false;
+        if (useDll == 0 || useDll == 1)
+        {
+            try
+            {
+                int res = XInputGetState14(0, ref state);
+                useDll = 1;
+                return res == 0;
+            }
+            catch { if (useDll == 1) { useDll = -1; return false; } }
+        }
+        try
+        {
+            int res = XInputGetState910(0, ref state);
+            useDll = 2;
+            return res == 0;
+        }
+        catch
+        {
+            useDll = -1;
+            return false;
+        }
+    }
+
+    public const ushort DPAD_UP = 0x0001;
+    public const ushort DPAD_DOWN = 0x0002;
+    public const ushort DPAD_LEFT = 0x0004;
+    public const ushort DPAD_RIGHT = 0x0008;
+    public const ushort START = 0x0010;
+    public const ushort BACK = 0x0020;
+    public const ushort LB = 0x0100;
+    public const ushort RB = 0x0200;
+    public const ushort BTN_A = 0x1000;
+    public const ushort BTN_B = 0x2000;
+    public const ushort BTN_X = 0x4000;
+    public const ushort BTN_Y = 0x8000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct XInputVibration
+    {
+        public ushort wLeftMotorSpeed;
+        public ushort wRightMotorSpeed;
+    }
+
+    [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")]
+    static extern int XInputSetState14(int dwUserIndex, ref XInputVibration pVibration);
+
+    [DllImport("xinput9_1_0.dll", EntryPoint = "XInputSetState")]
+    static extern int XInputSetState910(int dwUserIndex, ref XInputVibration pVibration);
+
+    public static void RumblePulse(int leftSpeed, int rightSpeed, int durationMs)
+    {
+        if (useDll == -1) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                var vib = new XInputVibration { wLeftMotorSpeed = (ushort)leftSpeed, wRightMotorSpeed = (ushort)rightSpeed };
+                var zero = new XInputVibration { wLeftMotorSpeed = 0, wRightMotorSpeed = 0 };
+                if (useDll == 1) XInputSetState14(0, ref vib);
+                else XInputSetState910(0, ref vib);
+                Thread.Sleep(durationMs);
+                if (useDll == 1) XInputSetState14(0, ref zero);
+                else XInputSetState910(0, ref zero);
+            }
+            catch { }
+        });
+    }
+}
+
+static class ArcadeAudio
+{
+    public static bool Muted = false;
+
+    public static void PlayTone(int freqHz, int durationMs)
+    {
+        if (Muted) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                int sampleRate = 22050;
+                int samples = (sampleRate * durationMs) / 1000;
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms))
+                {
+                    bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+                    bw.Write(36 + samples * 2);
+                    bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+                    bw.Write(Encoding.ASCII.GetBytes("fmt "));
+                    bw.Write(16);
+                    bw.Write((short)1);
+                    bw.Write((short)1);
+                    bw.Write(sampleRate);
+                    bw.Write(sampleRate * 2);
+                    bw.Write((short)2);
+                    bw.Write((short)16);
+                    bw.Write(Encoding.ASCII.GetBytes("data"));
+                    bw.Write(samples * 2);
+                    for (int i = 0; i < samples; i++)
+                    {
+                        double t = i / (double)sampleRate;
+                        double env = 1.0 - (i / (double)samples);
+                        short val = (short)(Math.Sin(2 * Math.PI * freqHz * t) * 4200 * env);
+                        bw.Write(val);
+                    }
+                    bw.Flush();
+                    ms.Position = 0;
+                    using (var sp = new System.Media.SoundPlayer(ms))
+                        sp.PlaySync();
+                }
+            }
+            catch { }
+        });
+    }
+
+    public static void PlayStartChime()
+    {
+        PlayTone(880, 90);
+    }
+}
+
 class MainForm : Form
 {
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    static extern IntPtr LoadCursorFromFile(string lpFileName);
+
     static readonly Color Back = Color.FromArgb(11, 14, 12), Side = Color.FromArgb(8, 10, 9), Raised = Color.FromArgb(22, 30, 24), Fore = Color.FromArgb(217, 239, 224), Accent = Color.FromArgb(57, 255, 20);
     readonly string store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SWBLauncher");
     string root = "", scannedAt = "", lastDownloadDir = "";
     List<FileEntry> files = new List<FileEntry>();
+    List<Game> installedPcGames = new List<Game>();
     List<Game> games = new List<Game>();
     readonly List<string> views = new List<string>();
     string view = "All games";
@@ -3506,6 +4574,9 @@ class MainForm : Form
     readonly ToolTip sideTip = new ToolTip();
     readonly Dictionary<string, string> platformFamilyOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> hiddenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> favoriteKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, HashSet<string>> collections = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+    bool isFullscreen = false;
     int hoveredSideIndex = -1;
     int dragSideIdx = -1;
     int dropSideIdx = -1;
@@ -3520,10 +4591,16 @@ class MainForm : Form
     readonly ToolStripMenuItem miSystems = new ToolStripMenuItem("Systems");
     readonly ToolStripMenuItem miFeeds = new ToolStripMenuItem("Feeds & Updates");
     readonly ToolStripMenuItem miScan = new ToolStripMenuItem("Scan library");
+    readonly ToolStripMenuItem miScanPc = new ToolStripMenuItem("Scan Installed PC Games");
     readonly ToolStripMenuItem miFolder = new ToolStripMenuItem("Change folder");
     readonly ToolStripMenuItem miArt = new ToolStripMenuItem("Get box art");
     readonly ToolStripMenuItem miEmu = new ToolStripMenuItem("Emulators & API Keys");
+    readonly ToolStripMenuItem miRandom = new ToolStripMenuItem("🎲 Surprise Me (Random Game)");
+    readonly ToolStripMenuItem miFullscreen = new ToolStripMenuItem("Toggle Fullscreen (F11)");
+    readonly ToolStripMenuItem miSyncBackup = new ToolStripMenuItem("☁ Backup Saves & Profile to MEGA");
+    readonly ToolStripMenuItem miSyncRestore = new ToolStripMenuItem("☁ Restore Saves & Profile from MEGA");
     readonly ToolStripMenuItem miUpdate = new ToolStripMenuItem("Update App (GitHub)");
+    readonly Button updateReadyPill;
     readonly Label status = new Label();
 
     Button MakeButton(string text, int width)
@@ -3536,6 +4613,11 @@ class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (keyData == Keys.F11)
+        {
+            ToggleFullscreen();
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.F))
         {
             search.Focus();
@@ -3554,6 +4636,23 @@ class MainForm : Form
     public MainForm()
     {
         Text = "SWB Launcher";
+        try
+        {
+            string icoFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "swb.ico");
+            if (File.Exists(icoFile)) Icon = new Icon(icoFile);
+            else Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        }
+        catch { }
+        try
+        {
+            string curFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "nuclear.cur");
+            if (File.Exists(curFile))
+            {
+                IntPtr hCur = LoadCursorFromFile(curFile);
+                if (hCur != IntPtr.Zero) Cursor = new Cursor(hCur);
+            }
+        }
+        catch { }
         Size = new Size(1200, 760);
         MinimumSize = new Size(900, 500);
         StartPosition = FormStartPosition.CenterScreen;
@@ -3607,7 +4706,17 @@ class MainForm : Form
         sort.Items.AddRange(new object[] { "Name", "Size" });
         sort.SelectedIndex = 0;
 
-        bar.Controls.AddRange(new Control[] { hamburgerBtn, brand, searchLbl, search, sort });
+        updateReadyPill = MakeButton("★ Update Ready", 126);
+        updateReadyPill.BackColor = Accent;
+        updateReadyPill.ForeColor = Color.FromArgb(8, 12, 9);
+        updateReadyPill.Font = new Font("Consolas", 9f, FontStyle.Bold);
+        updateReadyPill.Top = 9;
+        updateReadyPill.Left = bar.Width - 520;
+        updateReadyPill.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        updateReadyPill.Visible = false;
+        updateReadyPill.Click += delegate { CheckForAppUpdate(); };
+
+        bar.Controls.AddRange(new Control[] { hamburgerBtn, brand, updateReadyPill, searchLbl, search, sort });
 
         navMenu.BackColor = Color.FromArgb(18, 24, 20);
         navMenu.ForeColor = Fore;
@@ -3617,7 +4726,7 @@ class MainForm : Form
         {
             miHome, miAll, miSystems, miFeeds,
             new ToolStripSeparator(),
-            miScan, miFolder, miArt, miEmu,
+            miRandom, miScan, miScanPc, miFolder, miArt, miEmu, miSyncBackup, miSyncRestore, miFullscreen,
             new ToolStripSeparator(),
             miUpdate
         });
@@ -3783,9 +4892,14 @@ class MainForm : Form
         miSystems.Click += delegate { ShowSystemsHome(); };
         miFeeds.Click += delegate { ShowFeeds(); };
         miScan.Click += delegate { ChooseFolder(); };
+        miScanPc.Click += delegate { StartScanInstalledPc(); };
         miFolder.Click += delegate { ChooseFolder(); };
         miArt.Click += delegate { StartArt(); };
         miEmu.Click += delegate { EditEmulators(); };
+        miRandom.Click += delegate { PickRandomGame(); };
+        miSyncBackup.Click += delegate { BackupProfileToMega(); };
+        miSyncRestore.Click += delegate { RestoreProfileFromMega(); };
+        miFullscreen.Click += delegate { ToggleFullscreen(); };
         miUpdate.Click += delegate { CheckForAppUpdate(); };
         search.TextChanged += delegate
         {
@@ -3814,6 +4928,7 @@ class MainForm : Form
         {
             ShowGameDetails(g);
         };
+        homePanel.OnSetSystemBanner = delegate(string platName) { SetSystemBanner(platName); };
         homePanel.OpenFeedsClicked += delegate
         {
             ShowFeeds();
@@ -3835,6 +4950,17 @@ class MainForm : Form
                 Play();
         };
         grid.GetHiddenCount = delegate { return hiddenKeys.Count; };
+        grid.IsFavorite = delegate(Game g) { return g != null && favoriteKeys.Contains(HiddenKeyOf(g)); };
+        grid.ToggleFavoriteRequested += delegate(Game g) { ToggleFavorite(g); };
+        grid.CollectionRequested += delegate(Game g) { AddToCollectionDialog(g); };
+        homePanel.GetCollections = delegate
+        {
+            var res = new Dictionary<string, List<Game>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in collections)
+                res[kv.Key] = games.Where(g => kv.Value.Contains(HiddenKeyOf(g))).OrderBy(g => g.Name).ToList();
+            return res;
+        };
+        homePanel.IsFavorite = delegate(Game g) { return g != null && favoriteKeys.Contains(HiddenKeyOf(g)); };
         grid.DownloadRequested += delegate(Game g) { StartMegaDownload(g); };
         grid.DownloadArtRequested += delegate(Game g) { DownloadBoxArtFromGoogle(g); };
         grid.UploadArtRequested += delegate(Game g) { UploadGameArt(g); };
@@ -3844,11 +4970,13 @@ class MainForm : Form
         try { Load_(); }
         catch (Exception ex) { MessageBox.Show("Could not read the saved library: " + ex.Message, Text); }
         Refill();
+        StartXboxControllerPolling();
         Shown += delegate
         {
-            EnsureMesenOnFirstRun();
+            EnsureEmulatorPackOnFirstRun();
             EnsureSgdbKey();
             AutoStartMegaAndScan();
+            SilentUpdateCheck();
         };
     }
 
@@ -3910,7 +5038,9 @@ class MainForm : Form
         netflixHome = false;
         systemsHome = false;
         // Prefer exact platform match; if it's a family name, use family: filter
-        if (games.Any(g => String.Equals(g.Platform, platformOrFamily, StringComparison.OrdinalIgnoreCase)))
+        if (platformOrFamily.StartsWith("col:", StringComparison.Ordinal))
+            view = platformOrFamily;
+        else if (games.Any(g => String.Equals(g.Platform, platformOrFamily, StringComparison.OrdinalIgnoreCase)))
             view = platformOrFamily;
         else
             view = "family:" + platformOrFamily;
@@ -4056,6 +5186,154 @@ class MainForm : Form
         }
     }
 
+    ushort prevPadButtons = 0;
+    DateTime lastPadMove = DateTime.MinValue;
+    bool padConnectedShown = false;
+
+    void StartXboxControllerPolling()
+    {
+        var padTimer = new System.Windows.Forms.Timer { Interval = 65 };
+        padTimer.Tick += delegate
+        {
+            if (Form.ActiveForm != this) return;
+            XboxController.XInputState st;
+            if (!XboxController.TryGetState(out st)) return;
+            if (!padConnectedShown)
+            {
+                padConnectedShown = true;
+                if (status.Text.IndexOf("Xbox", StringComparison.OrdinalIgnoreCase) < 0)
+                    status.Text = "🎮 Xbox One controller connected  |  D-Pad/Stick: Move  •  A: Details/Open  •  X: Play  •  B: Home";
+            }
+
+            ushort btns = st.Gamepad.wButtons;
+            ushort pressed = (ushort)(btns & ~prevPadButtons);
+            prevPadButtons = btns;
+
+            bool up = (btns & XboxController.DPAD_UP) != 0 || st.Gamepad.sThumbLY > 16000;
+            bool down = (btns & XboxController.DPAD_DOWN) != 0 || st.Gamepad.sThumbLY < -16000;
+            bool left = (btns & XboxController.DPAD_LEFT) != 0 || st.Gamepad.sThumbLX < -16000;
+            bool right = (btns & XboxController.DPAD_RIGHT) != 0 || st.Gamepad.sThumbLX > 16000;
+
+            if ((up || down || left || right) && (DateTime.UtcNow - lastPadMove).TotalMilliseconds > 170)
+            {
+                lastPadMove = DateTime.UtcNow;
+                int dx = left ? -1 : (right ? 1 : 0);
+                int dy = up ? -1 : (down ? 1 : 0);
+                if (grid.Visible)
+                    grid.MoveSelection(dx, dy);
+                else if (homePanel.Visible)
+                    homePanel.MoveSelection(dx, dy);
+            }
+
+            if ((pressed & XboxController.LB) != 0) ShowNetflixHome();
+            else if ((pressed & XboxController.RB) != 0) ShowAllGames();
+            else if ((pressed & XboxController.BTN_Y) != 0) ShowFeeds();
+            else if ((pressed & XboxController.BACK) != 0) PickRandomGame();
+            else if ((pressed & XboxController.START) != 0) navMenu.Show(hamburgerBtn, new Point(0, hamburgerBtn.Height + 2));
+            else if ((pressed & XboxController.BTN_B) != 0) ShowNetflixHome();
+            else if ((pressed & XboxController.BTN_A) != 0)
+            {
+                if (homePanel.Visible)
+                    homePanel.ActivateSelection();
+                else if (grid.Visible && grid.Selected != null)
+                {
+                    if (systemsHome && grid.Selected.Key != null && grid.Selected.Key.StartsWith("sys:", StringComparison.Ordinal))
+                        OpenSystem(grid.Selected.Key.Substring(4));
+                    else
+                        ShowGameDetails(grid.Selected);
+                }
+            }
+            else if ((pressed & XboxController.BTN_X) != 0 && grid.Visible && grid.Selected != null)
+            {
+                if (!(systemsHome && grid.Selected.Key != null && grid.Selected.Key.StartsWith("sys:", StringComparison.Ordinal)))
+                    Play();
+            }
+        };
+        padTimer.Start();
+    }
+
+    void EnsureEmulatorPackOnFirstRun()
+    {
+        if (Emulators.EmuPackInitDone) return;
+        bool canceled = false;
+        Exception error = null;
+
+        using (var dlg = new Form())
+        {
+            dlg.Text = "First-Time Emulator Setup — SWB ARCADE";
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.ClientSize = new Size(460, 140);
+            dlg.MaximizeBox = false;
+            dlg.MinimizeBox = false;
+            dlg.ControlBox = false;
+            dlg.BackColor = Back;
+            dlg.ForeColor = Fore;
+            dlg.Font = Font;
+
+            var title = new Label
+            {
+                Left = 16, Top = 14, Width = 428, Height = 22,
+                Font = new Font("Consolas", 10f, FontStyle.Bold),
+                ForeColor = Accent,
+                Text = "Installing emulators for one-click play..."
+            };
+            var bar = new ProgressBar
+            {
+                Left = 16, Top = 44, Width = 428, Height = 20,
+                Minimum = 0, Maximum = 100, Style = ProgressBarStyle.Continuous
+            };
+            var detail = new Label
+            {
+                Left = 16, Top = 74, Width = 320, Height = 20,
+                ForeColor = Color.FromArgb(150, 185, 160),
+                Text = "Preparing emulator pack..."
+            };
+            var cancelBtn = MakeButton("Skip", 90);
+            cancelBtn.Left = 354;
+            cancelBtn.Top = 94;
+            cancelBtn.Click += delegate
+            {
+                canceled = true;
+                cancelBtn.Enabled = false;
+                detail.Text = "Skipping...";
+            };
+
+            dlg.Controls.AddRange(new Control[] { title, bar, detail, cancelBtn });
+
+            var worker = new BackgroundWorker { WorkerReportsProgress = true };
+            worker.DoWork += delegate
+            {
+                Emulators.DownloadGitHubEmulatorPack(
+                    delegate(int pct, string msg) { worker.ReportProgress(pct, msg); },
+                    delegate { return canceled; });
+            };
+            worker.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
+            {
+                bar.Value = Math.Max(0, Math.Min(100, e.ProgressPercentage));
+                if (e.UserState is string) detail.Text = (string)e.UserState;
+            };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                if (e.Error != null) error = e.Error.GetBaseException();
+                dlg.Close();
+            };
+            dlg.Shown += delegate { worker.RunWorkerAsync(); };
+            dlg.ShowDialog(this);
+        }
+
+        if (canceled || error is OperationCanceledException)
+        {
+            Emulators.EmuPackInitDone = true;
+            try { Emulators.Save(); } catch { }
+            status.Text = "Emulator pack setup skipped.";
+        }
+        else if (error == null)
+        {
+            status.Text = "All portable emulators installed and ready for one-click play.";
+        }
+    }
+
     void EnsureMesenOnFirstRun()
     {
         if (Emulators.MesenInitDone) return;
@@ -4172,6 +5450,11 @@ class MainForm : Form
 
     void AutoStartMegaAndScan()
     {
+        if (games.Count > 0)
+        {
+            status.Text = games.Count + " games ready  |  " + root;
+            return;
+        }
         string target = AskFolderToScan(true);
         if (target == null) return;
         StartScan(target);
@@ -4467,6 +5750,277 @@ class MainForm : Form
         }
     }
 
+    void LoadFavorites()
+    {
+        favoriteKeys.Clear();
+        try
+        {
+            string p = Stored("favorites.txt");
+            if (!File.Exists(p)) return;
+            foreach (string line in File.ReadAllLines(p, Encoding.UTF8))
+            {
+                string k = line.Trim();
+                if (k.Length > 0) favoriteKeys.Add(k);
+            }
+        }
+        catch { }
+    }
+
+    void SaveFavorites()
+    {
+        try
+        {
+            Directory.CreateDirectory(store);
+            File.WriteAllLines(Stored("favorites.txt"), favoriteKeys.ToArray(), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    void ToggleFavorite(Game g)
+    {
+        if (g == null) return;
+        string k = HiddenKeyOf(g);
+        if (favoriteKeys.Contains(k))
+        {
+            favoriteKeys.Remove(k);
+            status.Text = "Removed \"" + g.Name + "\" from Favorites.";
+        }
+        else
+        {
+            favoriteKeys.Add(k);
+            status.Text = "Added \"" + g.Name + "\" to Favorites.";
+        }
+        SaveFavorites();
+        grid.Invalidate();
+        if (netflixHome) homePanel.ShowLibrary(games);
+    }
+
+    void PickRandomGame()
+    {
+        var pool = (!netflixHome && !systemsHome && !feedsView)
+            ? games.Where(g => InView(g, view)).ToList()
+            : games;
+        if (pool == null || pool.Count == 0)
+        {
+            MessageBox.Show(this, "No games available to pick from.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        var pick = pool[new Random().Next(pool.Count)];
+        ShowGameDetails(pick);
+    }
+
+    void LoadCollections()
+    {
+        collections.Clear();
+        try
+        {
+            string p = Stored("collections.txt");
+            if (!File.Exists(p)) return;
+            foreach (string line in File.ReadAllLines(p, Encoding.UTF8))
+            {
+                string[] a = line.Split(new[] { '\t' }, 2);
+                if (a.Length < 2) continue;
+                string col = a[0].Trim(), key = a[1].Trim();
+                if (col.Length == 0 || key.Length == 0) continue;
+                HashSet<string> set;
+                if (!collections.TryGetValue(col, out set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    collections[col] = set;
+                }
+                set.Add(key);
+            }
+        }
+        catch { }
+    }
+
+    void SaveCollections()
+    {
+        try
+        {
+            Directory.CreateDirectory(store);
+            var lines = new List<string>();
+            foreach (var kv in collections)
+                foreach (string k in kv.Value)
+                    lines.Add(kv.Key + "\t" + k);
+            File.WriteAllLines(Stored("collections.txt"), lines, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    void AddToCollectionDialog(Game g)
+    {
+        if (g == null) return;
+        using (var d = new Form())
+        {
+            d.Text = "Add to Collection — " + g.Name;
+            d.FormBorderStyle = FormBorderStyle.FixedDialog;
+            d.StartPosition = FormStartPosition.CenterParent;
+            d.ClientSize = new Size(380, 140);
+            d.MaximizeBox = false;
+            d.MinimizeBox = false;
+            d.BackColor = Back;
+            d.ForeColor = Fore;
+            d.Font = Font;
+
+            var lbl = new Label { Left = 14, Top = 14, Width = 350, Text = "Collection name (pick existing or type a new one):" };
+            var box = new ComboBox { Left = 14, Top = 42, Width = 350, BackColor = Raised, ForeColor = Fore };
+            foreach (var k in collections.Keys.OrderBy(x => x)) box.Items.Add(k);
+            var ok = MakeButton("Add", 90); ok.Left = 180; ok.Top = 88; ok.DialogResult = DialogResult.OK;
+            var cancel = MakeButton("Cancel", 90); cancel.Left = 274; cancel.Top = 88; cancel.DialogResult = DialogResult.Cancel;
+            d.Controls.AddRange(new Control[] { lbl, box, ok, cancel });
+            d.AcceptButton = ok;
+            d.CancelButton = cancel;
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+
+            string colName = box.Text.Trim();
+            if (colName.Length == 0) return;
+            HashSet<string> set;
+            if (!collections.TryGetValue(colName, out set))
+            {
+                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                collections[colName] = set;
+            }
+            set.Add(HiddenKeyOf(g));
+            SaveCollections();
+            Sidebar();
+            if (netflixHome) homePanel.ShowLibrary(games);
+            status.Text = "Added \"" + g.Name + "\" to collection \"" + colName + "\".";
+        }
+    }
+
+    void SetSystemBanner(string platformName)
+    {
+        if (String.IsNullOrEmpty(platformName)) return;
+        using (var d = new OpenFileDialog())
+        {
+            d.Title = "Select banner image for " + platformName;
+            d.Filter = "Image Files|*.png;*.jpg;*.jpeg|All Files|*.*";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            try
+            {
+                string sysDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "systems");
+                Directory.CreateDirectory(sysDir);
+                string ext = Path.GetExtension(d.FileName).ToLowerInvariant();
+                if (ext != ".png" && ext != ".jpg" && ext != ".jpeg") ext = ".png";
+                foreach (string oldExt in new[] { ".png", ".jpg", ".jpeg" })
+                {
+                    string oldFile = Path.Combine(sysDir, platformName + oldExt);
+                    if (File.Exists(oldFile)) File.Delete(oldFile);
+                }
+                File.Copy(d.FileName, Path.Combine(sysDir, platformName + ext), true);
+                SystemIcons.ClearCustomBanner(platformName);
+                homePanel.ShowLibrary(games);
+                status.Text = "Updated system banner for " + platformName + ".";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not set banner:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+    }
+
+    void BackupProfileToMega()
+    {
+        status.Text = "Backing up saves & profile to MEGA (/MEGA/SWBLauncher_Backup)...";
+        var w = new BackgroundWorker();
+        w.DoWork += delegate
+        {
+            string remote = "/MEGA/SWBLauncher_Backup";
+            foreach (string fn in new[] { "playtime.txt", "favorites.txt", "collections.txt", "platform_families.txt", "platform_order.txt" })
+            {
+                string p = Stored(fn);
+                if (File.Exists(p)) Library.UploadToMega(p, remote);
+            }
+            string savesDir = Stored("saves");
+            if (Directory.Exists(savesDir)) Library.UploadToMega(savesDir, remote);
+        };
+        w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            if (e.Error != null)
+            {
+                status.Text = "MEGA backup failed.";
+                MessageBox.Show(this, "Backup failed:\n" + e.Error.GetBaseException().Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                status.Text = "Saves & profile backed up to MEGA.";
+                MessageBox.Show(this, "Saves, playtime, favorites, and collections backed up to /MEGA/SWBLauncher_Backup.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        };
+        w.RunWorkerAsync();
+    }
+
+    void RestoreProfileFromMega()
+    {
+        var ans = MessageBox.Show(this, "Download saves & profile from /MEGA/SWBLauncher_Backup and overwrite local files?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (ans != DialogResult.Yes) return;
+        status.Text = "Restoring saves & profile from MEGA...";
+        var w = new BackgroundWorker();
+        w.DoWork += delegate
+        {
+            Directory.CreateDirectory(store);
+            Library.DownloadFromMega("/MEGA/SWBLauncher_Backup", store);
+        };
+        w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            if (e.Error != null)
+            {
+                status.Text = "MEGA restore failed.";
+                MessageBox.Show(this, "Restore failed:\n" + e.Error.GetBaseException().Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                LoadFavorites();
+                LoadCollections();
+        LoadInstalledPcGames();
+                LoadPlatformFamilies();
+                Refill();
+                status.Text = "Restored saves & profile from MEGA.";
+            }
+        };
+        w.RunWorkerAsync();
+    }
+
+    void ToggleFullscreen()
+    {
+        isFullscreen = !isFullscreen;
+        if (isFullscreen)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Maximized;
+        }
+        else
+        {
+            FormBorderStyle = FormBorderStyle.Sizable;
+            WindowState = FormWindowState.Normal;
+        }
+    }
+
+    void SilentUpdateCheck()
+    {
+        string localCs = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GameLibrary.cs");
+        if (!File.Exists(localCs)) return;
+        var w = new BackgroundWorker();
+        w.DoWork += delegate(object s, DoWorkEventArgs e)
+        {
+            string remote = DownloadTextWithFallback(
+                "https://raw.githubusercontent.com/cainn8221/launch/main/gamelibrary.cs",
+                "https://raw.githubusercontent.com/cainn8221/launch/main/GameLibrary.cs"
+            );
+            string cur = File.ReadAllText(localCs, Encoding.UTF8);
+            e.Result = !String.IsNullOrWhiteSpace(remote) &&
+                       remote.IndexOf("class MainForm", StringComparison.Ordinal) >= 0 &&
+                       !String.Equals(cur.Replace("\r\n", "\n"), remote.Replace("\r\n", "\n"), StringComparison.Ordinal);
+        };
+        w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            if (e.Error == null && e.Result is bool && (bool)e.Result)
+                updateReadyPill.Visible = true;
+        };
+        w.RunWorkerAsync();
+    }
+
     void HideGame(Game g)
     {
         if (g == null) return;
@@ -4492,6 +6046,8 @@ class MainForm : Form
     {
         LoadPlatformFamilies();
         LoadHidden();
+        LoadFavorites();
+        LoadCollections();
         if (File.Exists(Stored("library.txt")))
         {
             string[] lines = File.ReadAllLines(Stored("library.txt"), Encoding.UTF8);
@@ -4519,6 +6075,71 @@ class MainForm : Form
     {
         string target = AskFolderToScan(false);
         if (target != null) StartScan(target);
+    }
+
+    void LoadInstalledPcGames()
+    {
+        installedPcGames.Clear();
+        try
+        {
+            string p = Stored("installed_pc.txt");
+            if (!File.Exists(p)) return;
+            foreach (string line in File.ReadAllLines(p, Encoding.UTF8))
+            {
+                string[] a = line.Split('\t');
+                if (a.Length < 4) continue;
+                long b = 0;
+                long.TryParse(a[2], out b);
+                installedPcGames.Add(new Game
+                {
+                    Key = a[0],
+                    Name = a[1],
+                    Platform = "PC",
+                    Family = "PC",
+                    Bytes = b,
+                    DirectLaunch = a[3],
+                    Launch = new List<FileEntry> { new FileEntry { Rel = a[3], Bytes = b } }
+                });
+            }
+        }
+        catch { }
+    }
+
+    void SaveInstalledPcGames()
+    {
+        try
+        {
+            Directory.CreateDirectory(store);
+            var lines = installedPcGames.Select(g => g.Key + "\t" + g.Name + "\t" + g.Bytes + "\t" + (g.DirectLaunch ?? "")).ToList();
+            File.WriteAllLines(Stored("installed_pc.txt"), lines, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    void StartScanInstalledPc()
+    {
+        SetBusy(true);
+        status.Text = "Scanning PC for installed Steam, Epic, Xbox & local games...";
+        var w = new BackgroundWorker();
+        w.DoWork += delegate(object s, DoWorkEventArgs e)
+        {
+            e.Result = Library.ScanInstalledPcGames();
+        };
+        w.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            SetBusy(false);
+            if (e.Error != null)
+            {
+                status.Text = "PC game scan failed.";
+                return;
+            }
+            installedPcGames = (List<Game>)e.Result;
+            SaveInstalledPcGames();
+            Refill();
+            status.Text = "Found " + installedPcGames.Count + " installed PC games.";
+            StartArt();
+        };
+        w.RunWorkerAsync();
     }
 
     void StartScan(string target)
@@ -4625,7 +6246,14 @@ class MainForm : Form
 
     void Refill()
     {
-        games = Library.Build(files).Where(g => !hiddenKeys.Contains(HiddenKeyOf(g))).ToList();
+        var built = Library.Build(files);
+        var existingPcNames = new HashSet<string>(built.Where(g => Emulators.IsPc(g.Platform)).Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (Game pcg in installedPcGames)
+        {
+            if (!existingPcNames.Contains(pcg.Name))
+                built.Add(pcg);
+        }
+        games = built.Where(g => !hiddenKeys.Contains(HiddenKeyOf(g))).ToList();
         foreach (Game g in games)
         {
             string famOverride;
@@ -4635,6 +6263,7 @@ class MainForm : Form
             if (g.Art == null && File.Exists(saved)) g.Art = saved;
         }
         grid.Root = root;
+        grid.ArtPool = games;
         grid.Selected = null;
         homePanel.Root = root;
         homePanel.Selected = null;
@@ -4652,6 +6281,13 @@ class MainForm : Form
     bool InView(Game g, string v)
     {
         if (v == "All games") return true;
+        if (v.StartsWith("status:", StringComparison.Ordinal))
+            return String.Equals(PlayStats.Get(g).Status, v.Substring(7), StringComparison.OrdinalIgnoreCase);
+        if (v.StartsWith("col:", StringComparison.Ordinal))
+        {
+            HashSet<string> set;
+            return collections.TryGetValue(v.Substring(4), out set) && set.Contains(HiddenKeyOf(g));
+        }
         if (v.StartsWith("family:", StringComparison.Ordinal))
             return String.Equals(g.Family, v.Substring(7), StringComparison.OrdinalIgnoreCase);
         return String.Equals(g.Platform, v, StringComparison.OrdinalIgnoreCase);
@@ -4680,6 +6316,24 @@ class MainForm : Form
         }
 
 
+
+        foreach (string stName in new[] { "Playing", "Completed", "100%", "Backlog" })
+        {
+            int stCount = games.Count(g => String.Equals(PlayStats.Get(g).Status, stName, StringComparison.OrdinalIgnoreCase));
+            if (stCount == 0) continue;
+            string sk = "status:" + stName;
+            views.Add(sk);
+            side.Items.Add("  ★ " + stName + "  (" + stCount + ")");
+        }
+
+        foreach (var kv in collections.OrderBy(k => k.Key))
+        {
+            int cnt = games.Count(g => kv.Value.Contains(HiddenKeyOf(g)));
+            if (cnt == 0) continue;
+            string ck = "col:" + kv.Key;
+            views.Add(ck);
+            side.Items.Add("  📁 " + kv.Key + "  (" + cnt + ")");
+        }
 
         if (!views.Contains(view) || view == "__sep__") view = netflixHome ? "__home__" : "All games";
         int idx = views.IndexOf(view);
@@ -4971,11 +6625,28 @@ class MainForm : Form
             };
             var t3 = new TextBox { Left = 12, Top = 150, Width = 528, BackColor = Raised, ForeColor = Fore, Text = currentKey };
 
+            string biosDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emulators", "DuckStation", "bios");
+            bool hasPs1Bios = Directory.Exists(biosDir) && Directory.GetFiles(biosDir, "*.bin").Length > 0;
             var hint = new Label
             {
-                Left = 12, Top = 184, Width = 530, Height = 36,
-                ForeColor = Color.FromArgb(150, 175, 155),
-                Text = "NES uses bundled Mesen, SNES uses Snes9x, Mega Drive/Genesis uses BlastEm. PC games open as .exe."
+                Left = 12, Top = 184, Width = 380, Height = 36,
+                ForeColor = hasPs1Bios ? Accent : Color.FromArgb(255, 184, 0),
+                Text = "PS1 BIOS (DuckStation): " + (hasPs1Bios ? "✓ Found" : "Missing (.bin needed for PS1)")
+            };
+            var biosBtn = MakeButton("Add PS1 BIOS...", 138);
+            biosBtn.Left = 402; biosBtn.Top = 184;
+            biosBtn.Click += delegate
+            {
+                using (var bd = new OpenFileDialog { Filter = "PS1 BIOS (*.bin)|*.bin|All Files|*.*", Title = "Select PlayStation BIOS (.bin)" })
+                {
+                    if (bd.ShowDialog(f) == DialogResult.OK)
+                    {
+                        Directory.CreateDirectory(biosDir);
+                        File.Copy(bd.FileName, Path.Combine(biosDir, Path.GetFileName(bd.FileName)), true);
+                        hint.ForeColor = Accent;
+                        hint.Text = "PS1 BIOS (DuckStation): ✓ Added " + Path.GetFileName(bd.FileName);
+                    }
+                }
             };
             var updEmuBtn = MakeButton("Check Emulator Updates", 180); updEmuBtn.Left = 12; updEmuBtn.Top = 232;
             updEmuBtn.Click += delegate { CheckEmulatorUpdates(); };
@@ -4997,7 +6668,7 @@ class MainForm : Form
                 using (var d = new FolderBrowserDialog())
                     if (d.ShowDialog(f) == DialogResult.OK) t2.Text = d.SelectedPath;
             };
-            f.Controls.AddRange(new Control[] { l1, t1, b1, l2, t2, b2, l3, t3, hint, updEmuBtn, ok, cancel });
+            f.Controls.AddRange(new Control[] { l1, t1, b1, l2, t2, b2, l3, t3, hint, biosBtn, updEmuBtn, ok, cancel });
             f.AcceptButton = ok;
             f.CancelButton = cancel;
             if (f.ShowDialog(this) == DialogResult.OK)
@@ -5078,9 +6749,25 @@ class MainForm : Form
                 Text = g.Name
             };
 
+            ComboBox discPicker = null;
+            if (g.Launch != null && g.Launch.Count > 1)
+            {
+                discPicker = new ComboBox
+                {
+                    Left = 260, Top = 56, Width = 560,
+                    DropDownStyle = ComboBoxStyle.DropDownList,
+                    BackColor = nucPanel, ForeColor = nucText,
+                    Font = new Font("Consolas", 9f)
+                };
+                foreach (var fe in g.Launch)
+                    discPicker.Items.Add(Path.GetFileName(fe.Rel));
+                discPicker.SelectedIndex = 0;
+                dlg.Controls.Add(discPicker);
+            }
+
             var playBar = new Panel
             {
-                Left = 260, Top = 64, Width = 560, Height = 62,
+                Left = 260, Top = discPicker != null ? 86 : 64, Width = 560, Height = 62,
                 BackColor = nucPanel
             };
             playBar.Paint += delegate(object s, PaintEventArgs e)
@@ -5127,6 +6814,12 @@ class MainForm : Form
             };
             playBtn.Click += delegate
             {
+                if (discPicker != null && discPicker.SelectedIndex > 0 && discPicker.SelectedIndex < g.Launch.Count)
+                {
+                    var chosen = g.Launch[discPicker.SelectedIndex];
+                    g.Launch.RemoveAt(discPicker.SelectedIndex);
+                    g.Launch.Insert(0, chosen);
+                }
                 dlg.Close();
                 grid.Selected = g;
                 Play();
@@ -5183,7 +6876,7 @@ class MainForm : Form
             };
             var sumBox = new TextBox
             {
-                Left = 260, Top = 260, Width = 560, Height = 280,
+                Left = 260, Top = 260, Width = 560, Height = 178,
                 Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
                 BackColor = nucPanel,
                 ForeColor = nucText,
@@ -5192,7 +6885,40 @@ class MainForm : Form
                 Text = "Loading game description..."
             };
 
-            dlg.Controls.AddRange(new Control[] { artBox, metaPanel, titleLbl, playBar, revHead, revBox, sumHead, sumBox });
+            var statusHead = new Label
+            {
+                Left = 260, Top = 446, Width = 140, Height = 20,
+                Font = new Font("Consolas", 9f, FontStyle.Bold),
+                ForeColor = nucGreen,
+                Text = "STATUS & NOTES"
+            };
+            var statusDrop = new ComboBox
+            {
+                Left = 406, Top = 443, Width = 150,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = nucPanel, ForeColor = nucAmber,
+                Font = new Font("Consolas", 9f, FontStyle.Bold)
+            };
+            statusDrop.Items.AddRange(new object[] { "(None)", "Playing", "Completed", "100%", "Backlog" });
+            int sIdx = statusDrop.Items.IndexOf(String.IsNullOrEmpty(stats.Status) ? "(None)" : stats.Status);
+            statusDrop.SelectedIndex = sIdx >= 0 ? sIdx : 0;
+
+            var notesBox = new TextBox
+            {
+                Left = 260, Top = 472, Width = 560, Height = 68,
+                Multiline = true, ScrollBars = ScrollBars.Vertical,
+                BackColor = nucPanel, ForeColor = nucText,
+                Font = new Font("Segoe UI", 9f),
+                BorderStyle = BorderStyle.FixedSingle,
+                Text = stats.Notes ?? ""
+            };
+            dlg.FormClosing += delegate
+            {
+                string stVal = statusDrop.SelectedIndex <= 0 ? "" : Convert.ToString(statusDrop.SelectedItem);
+                PlayStats.SetStatusAndNotes(g, stVal, notesBox.Text);
+            };
+
+            dlg.Controls.AddRange(new Control[] { artBox, metaPanel, titleLbl, playBar, revHead, revBox, sumHead, sumBox, statusHead, statusDrop, notesBox });
             dlg.CancelButton = closeBtn;
 
             var worker = new BackgroundWorker();
@@ -5219,8 +6945,185 @@ class MainForm : Form
                     "DEVELOPER:\n" + (String.IsNullOrEmpty(info.Developer) ? "Unknown" : info.Developer) + "\n\n" +
                     "GENRES:\n" + (String.IsNullOrEmpty(info.Genres) ? "General" : info.Genres);
             };
+            ushort dlgPrevBtns = 0;
+            var dlgPadTimer = new System.Windows.Forms.Timer { Interval = 70 };
+            dlgPadTimer.Tick += delegate
+            {
+                if (Form.ActiveForm != dlg) return;
+                XboxController.XInputState dst;
+                if (!XboxController.TryGetState(out dst)) return;
+                ushort b = dst.Gamepad.wButtons;
+                ushort pr = (ushort)(b & ~dlgPrevBtns);
+                dlgPrevBtns = b;
+                if ((pr & XboxController.BTN_A) != 0) { dlgPadTimer.Stop(); playBtn.PerformClick(); }
+                else if ((pr & XboxController.BTN_B) != 0) { dlgPadTimer.Stop(); dlg.Close(); }
+            };
+            dlg.FormClosed += delegate { dlgPadTimer.Stop(); dlgPadTimer.Dispose(); };
+            dlg.Shown += delegate { worker.RunWorkerAsync(); dlgPadTimer.Start(); };
+            dlg.ShowDialog(this);
+        }
+    }
+
+    void PlayFromMega(Game g)
+    {
+        if (g == null || g.Launch == null || g.Launch.Count == 0) return;
+        string baseRemote = root.Substring(5).TrimEnd('/');
+        string rel = g.Launch[0].Rel.Replace('\\', '/').TrimStart('/');
+        int lastSlash = rel.LastIndexOf('/');
+        bool folderDownload = lastSlash >= 0 && (g.Launch.Count > 1 || Emulators.IsPc(g.Platform));
+        string remoteTarget = folderDownload
+            ? (baseRemote + "/" + rel.Substring(0, lastSlash))
+            : (baseRemote + "/" + rel);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "swb_play_" + Guid.NewGuid().ToString("N"));
+        Exception dlError = null;
+        bool canceled = false;
+
+        using (var dlg = new Form())
+        {
+            dlg.Text = "Loading from MEGA — " + g.Name;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.ClientSize = new Size(440, 124);
+            dlg.MaximizeBox = false;
+            dlg.MinimizeBox = false;
+            dlg.ControlBox = false;
+            dlg.BackColor = Back;
+            dlg.ForeColor = Fore;
+            dlg.Font = Font;
+
+            var lbl = new Label
+            {
+                Left = 16, Top = 16, Width = 408, Height = 22,
+                Font = new Font("Consolas", 10f, FontStyle.Bold),
+                ForeColor = Accent,
+                Text = "Downloading " + g.Name + " from MEGA..."
+            };
+            var bar = new ProgressBar
+            {
+                Left = 16, Top = 46, Width = 408, Height = 18,
+                Style = ProgressBarStyle.Marquee
+            };
+            var cancelBtn = MakeButton("Cancel", 90);
+            cancelBtn.Left = 334;
+            cancelBtn.Top = 78;
+            cancelBtn.Click += delegate
+            {
+                canceled = true;
+                dlg.Close();
+            };
+
+            dlg.Controls.AddRange(new Control[] { lbl, bar, cancelBtn });
+
+            var worker = new BackgroundWorker();
+            worker.DoWork += delegate
+            {
+                Library.DownloadFromMega(remoteTarget, tempDir);
+            };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                if (e.Error != null) dlError = e.Error.GetBaseException();
+                if (!dlg.IsDisposed) dlg.Close();
+            };
             dlg.Shown += delegate { worker.RunWorkerAsync(); };
             dlg.ShowDialog(this);
+        }
+
+        if (canceled)
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            status.Text = "Play canceled.";
+            return;
+        }
+        if (dlError != null)
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            MessageBox.Show(this, "Could not download " + g.Name + " from MEGA:\n\n" + dlError.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        string fileName = Path.GetFileName(rel);
+        string localPath = Path.Combine(tempDir, fileName);
+        if (!File.Exists(localPath) && Directory.Exists(tempDir))
+        {
+            string[] matches = Directory.GetFiles(tempDir, fileName, SearchOption.AllDirectories);
+            if (matches.Length > 0) localPath = matches[0];
+        }
+        if (!File.Exists(localPath))
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            MessageBox.Show(this, "Downloaded from MEGA, but could not locate playable file: " + fileName, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        // Auto-extract .zip / .7z / .rar ROMs inside tempDir before launching
+        string dlExt = Path.GetExtension(localPath).TrimStart('.').ToLowerInvariant();
+        if (dlExt == "zip" || dlExt == "7z" || dlExt == "rar")
+        {
+            try
+            {
+                if (Emulators.TryExtractAnyArchive(localPath, tempDir))
+                {
+                    try { File.Delete(localPath); } catch { }
+                    var extracted = Directory.GetFiles(tempDir, "*.*", SearchOption.AllDirectories)
+                        .Where(f => !Regex.IsMatch(Path.GetExtension(f), @"^\.(txt|nfo|jpg|jpeg|png|url|md)$", RegexOptions.IgnoreCase))
+                        .OrderByDescending(f => Regex.IsMatch(Path.GetExtension(f), @"^\.(cue|gdi|exe|nes|sfc|smc|z64|v64|n64|nds|gba|gbc|gb|md|gen|iso|chd)$", RegexOptions.IgnoreCase) ? 1 : 0)
+                        .ToList();
+                    if (extracted.Count > 0) localPath = extracted[0];
+                }
+            }
+            catch { }
+        }
+
+        PlayStats.RestoreSavesToTemp(g, Path.GetDirectoryName(localPath));
+
+        Process proc = null;
+        if (Emulators.IsPc(g.Platform))
+        {
+            try
+            {
+                proc = Process.Start(new ProcessStartInfo { FileName = localPath, WorkingDirectory = Path.GetDirectoryName(localPath), UseShellExecute = true });
+                PlayStats.TrackProcess(g, proc);
+                status.Text = "Playing " + g.Name + " (temp ROM will auto-delete on exit)";
+            }
+            catch (Exception ex)
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                MessageBox.Show(this, "Could not open " + g.Name + ".\n" + ex.Message, Text);
+                return;
+            }
+        }
+        else
+        {
+            string err;
+            if (!Emulators.TryLaunch(g.Platform, localPath, out proc, out err))
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                MessageBox.Show(this, "Could not play " + g.Name + ".\n\n" + err, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            PlayStats.TrackProcess(g, proc);
+            status.Text = "Playing " + g.Name + " (temp ROM will auto-delete on exit)";
+        }
+
+        if (proc != null)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { proc.WaitForExit(); } catch { }
+                PlayStats.BackupSavesFromTemp(g, tempDir);
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    try
+                    {
+                        if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                        break;
+                    }
+                    catch { Thread.Sleep(500); }
+                }
+                if (IsHandleCreated)
+                    BeginInvoke((Action)delegate { status.Text = "Finished " + g.Name + " — temporary ROM deleted."; });
+            });
         }
     }
 
@@ -5229,17 +7132,30 @@ class MainForm : Form
         Game g = grid.Selected;
         if (g == null) return;
         if (g.Key != null && g.Key.StartsWith("sys:", StringComparison.Ordinal)) return;
+        ArcadeAudio.PlayStartChime();
+        XboxController.RumblePulse(24000, 14000, 120);
         if (g.Launch == null || g.Launch.Count == 0)
         {
             MessageBox.Show(this, "No playable file for " + g.Name, Text);
             return;
         }
+        if (!String.IsNullOrEmpty(g.DirectLaunch))
+        {
+            try
+            {
+                var psi = new ProcessStartInfo { FileName = g.DirectLaunch, UseShellExecute = true };
+                if (File.Exists(g.DirectLaunch)) psi.WorkingDirectory = Path.GetDirectoryName(g.DirectLaunch);
+                Process proc = Process.Start(psi);
+                PlayStats.TrackProcess(g, proc);
+                status.Text = "Launched " + g.Name;
+            }
+            catch (Exception ex) { MessageBox.Show(this, "Could not launch " + g.Name + ".\n" + ex.Message, Text); }
+            return;
+        }
+
         if (root.StartsWith("mega:", StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show(this,
-                g.Name + " is listed from MEGA cloud and is not on this PC yet.\n\n" +
-                "Download it in the MEGA app, then use Change folder to point at the local path to play.",
-                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            PlayFromMega(g);
             return;
         }
 
