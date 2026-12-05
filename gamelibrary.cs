@@ -2345,105 +2345,6 @@ class NetflixHomePanel : Panel
             c.Dispose();
         }
 
-        // 1. Bottom of Home: LATEST GAME FEEDS strip (async populated)
-        var homeFeedsHost = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = 260,
-            BackColor = Color.FromArgb(11, 14, 12),
-            Padding = new Padding(24, 6, 24, 16)
-        };
-        var feedsHead = new Label
-        {
-            Text = "LATEST GAME FEEDS  ›",
-            Left = 24, Top = 6, Width = 360, Height = 28,
-            Font = new Font("Consolas", 13f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(57, 255, 20),
-            Cursor = Cursors.Hand
-        };
-        feedsHead.Click += delegate { if (OpenFeedsClicked != null) OpenFeedsClicked(); };
-        var feedsLoadingLbl = new Label
-        {
-            Text = "Loading latest Steam releases & gaming news...",
-            Left = 24, Top = 42, Width = 500, Height = 24,
-            Font = new Font("Consolas", 9.5f),
-            ForeColor = Color.FromArgb(134, 179, 146)
-        };
-        homeFeedsHost.Controls.Add(feedsHead);
-        homeFeedsHost.Controls.Add(feedsLoadingLbl);
-        rowsHost.Controls.Add(homeFeedsHost);
-
-        FeedsPanel.GetHomeFeedsAsync(delegate(List<FeedItem> feedItems)
-        {
-            if (homeFeedsHost.IsDisposed) return;
-            homeFeedsHost.SuspendLayout();
-            if (feedsLoadingLbl.Parent == homeFeedsHost) homeFeedsHost.Controls.Remove(feedsLoadingLbl);
-            int y = 40;
-            int count = Math.Min(4, feedItems.Count);
-            if (count == 0)
-            {
-                homeFeedsHost.Controls.Add(new Label
-                {
-                    Text = "No feed items available right now. Open the Feeds tab to refresh.",
-                    Left = 24, Top = 42, Width = 540, Height = 24,
-                    Font = new Font("Consolas", 9f),
-                    ForeColor = Color.FromArgb(134, 179, 146)
-                });
-                homeFeedsHost.Height = 90;
-            }
-            else
-            {
-                for (int fi = 0; fi < count; fi++)
-                {
-                    FeedItem fItem = feedItems[fi];
-                    var fc = new Panel
-                    {
-                        Left = 24, Top = y, Width = Math.Max(420, homeFeedsHost.ClientSize.Width - 48), Height = 50,
-                        Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                        BackColor = Color.FromArgb(18, 24, 20),
-                        Cursor = Cursors.Hand
-                    };
-                    fc.Paint += delegate(object ps, PaintEventArgs pe)
-                    {
-                        using (var pen = new Pen(Color.FromArgb(38, 66, 44), 1))
-                            pe.Graphics.DrawRectangle(pen, 0, 0, fc.Width - 1, fc.Height - 1);
-                        using (var bar = new SolidBrush(fItem.Source.Contains("STEAM") ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0)))
-                            pe.Graphics.FillRectangle(bar, 0, 0, 4, fc.Height);
-                    };
-                    var sLbl = new Label
-                    {
-                        Left = 12, Top = 5, Width = 460, Height = 15,
-                        Font = new Font("Consolas", 7.8f, FontStyle.Bold),
-                        ForeColor = fItem.Source.Contains("STEAM") ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0),
-                        Text = fItem.Source + (String.IsNullOrEmpty(fItem.Date) ? "" : ("  •  " + fItem.Date)),
-                        Cursor = Cursors.Hand
-                    };
-                    var tLbl = new Label
-                    {
-                        Left = 12, Top = 22, Width = fc.Width - 24, Height = 22,
-                        Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                        Font = new Font("Consolas", 9.8f, FontStyle.Bold),
-                        ForeColor = Color.White,
-                        Text = fItem.Title,
-                        Cursor = Cursors.Hand
-                    };
-                    EventHandler openFeed = delegate
-                    {
-                        try { Process.Start(new ProcessStartInfo { FileName = fItem.Url, UseShellExecute = true }); }
-                        catch { }
-                    };
-                    fc.Click += openFeed;
-                    sLbl.Click += openFeed;
-                    tLbl.Click += openFeed;
-                    fc.Controls.AddRange(new Control[] { sLbl, tLbl });
-                    homeFeedsHost.Controls.Add(fc);
-                    y += 58;
-                }
-                homeFeedsHost.Height = y + 14;
-            }
-            homeFeedsHost.ResumeLayout(true);
-        });
-
         // 2. Family platform cabinet rows
         if (platformCards.Count > 0)
         {
@@ -2543,6 +2444,173 @@ class NetflixHomePanel : Panel
             };
             rowsHost.Controls.Add(recentRow);
         }
+        // 5. Very Top of Home: Modern horizontal LATEST GAME FEEDS strip
+        var homeFeedsHost = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 166,
+            BackColor = Color.FromArgb(11, 14, 12),
+            Padding = new Padding(24, 10, 24, 8)
+        };
+        var feedsHead = new Label
+        {
+            Text = "Latest Game Feeds",
+            Left = 24, Top = 10, Width = 200, Height = 26,
+            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+            ForeColor = Color.White,
+            Cursor = Cursors.Hand
+        };
+        feedsHead.Click += delegate { if (OpenFeedsClicked != null) OpenFeedsClicked(); };
+
+        var liveBadge = new Label
+        {
+            Text = "● LIVE",
+            Left = 228, Top = 14, Width = 62, Height = 20,
+            Font = new Font("Consolas", 8.5f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(57, 255, 20),
+            BackColor = Color.FromArgb(18, 36, 22),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Cursor = Cursors.Hand
+        };
+        liveBadge.Click += delegate { if (OpenFeedsClicked != null) OpenFeedsClicked(); };
+
+        var viewAllFeeds = new Label
+        {
+            Text = "View all  ›",
+            Width = 100, Height = 24,
+            Left = Math.Max(320, homeFeedsHost.ClientSize.Width - 124),
+            Top = 12,
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(134, 179, 146),
+            TextAlign = ContentAlignment.MiddleRight,
+            Cursor = Cursors.Hand
+        };
+        viewAllFeeds.Click += delegate { if (OpenFeedsClicked != null) OpenFeedsClicked(); };
+
+        var feedsStrip = new Panel
+        {
+            Left = 24, Top = 42,
+            Width = Math.Max(420, homeFeedsHost.ClientSize.Width - 48),
+            Height = 114,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = Color.FromArgb(11, 14, 12)
+        };
+        var feedsLoadingLbl = new Label
+        {
+            Text = "Loading latest Steam releases & gaming news...",
+            Left = 0, Top = 14, Width = 500, Height = 24,
+            Font = new Font("Segoe UI", 9.5f),
+            ForeColor = Color.FromArgb(134, 179, 146)
+        };
+        feedsStrip.Controls.Add(feedsLoadingLbl);
+        homeFeedsHost.Controls.AddRange(new Control[] { feedsHead, liveBadge, viewAllFeeds, feedsStrip });
+        rowsHost.Controls.Add(homeFeedsHost);
+
+        Action<List<FeedItem>> layoutFeedCards = null;
+        List<FeedItem> loadedFeedItems = new List<FeedItem>();
+        layoutFeedCards = delegate(List<FeedItem> items)
+        {
+            if (feedsStrip.IsDisposed) return;
+            feedsStrip.SuspendLayout();
+            while (feedsStrip.Controls.Count > 0)
+            {
+                Control c = feedsStrip.Controls[0];
+                feedsStrip.Controls.RemoveAt(0);
+                c.Dispose();
+            }
+            if (items == null || items.Count == 0)
+            {
+                feedsStrip.Controls.Add(new Label
+                {
+                    Text = "No feed items available right now. Click View all to refresh.",
+                    Left = 0, Top = 14, Width = 540, Height = 24,
+                    Font = new Font("Segoe UI", 9.5f),
+                    ForeColor = Color.FromArgb(134, 179, 146)
+                });
+                feedsStrip.ResumeLayout(true);
+                return;
+            }
+            int cols = Math.Max(2, Math.Min(4, feedsStrip.ClientSize.Width / 250));
+            int gap = 12;
+            int cardW = Math.Max(180, (feedsStrip.ClientSize.Width - gap * (cols - 1)) / cols);
+            int count = Math.Min(cols, items.Count);
+            for (int fi = 0; fi < count; fi++)
+            {
+                FeedItem fItem = items[fi];
+                bool isHover = false;
+                bool isSteam = fItem.Source.Contains("STEAM");
+                Color accentCol = isSteam ? Color.FromArgb(57, 255, 20) : Color.FromArgb(255, 184, 0);
+
+                var fc = new Panel
+                {
+                    Left = fi * (cardW + gap), Top = 0, Width = cardW, Height = 108,
+                    BackColor = Color.FromArgb(18, 25, 20),
+                    Cursor = Cursors.Hand
+                };
+                fc.Paint += delegate(object ps, PaintEventArgs pe)
+                {
+                    using (var topBar = new SolidBrush(accentCol))
+                        pe.Graphics.FillRectangle(topBar, 0, 0, fc.Width, 3);
+                    using (var pen = new Pen(isHover ? accentCol : Color.FromArgb(38, 66, 44), isHover ? 1.5f : 1f))
+                        pe.Graphics.DrawRectangle(pen, 0, 0, fc.Width - 1, fc.Height - 1);
+                };
+
+                var sLbl = new Label
+                {
+                    Left = 12, Top = 10, Width = cardW - 24, Height = 16,
+                    Font = new Font("Consolas", 7.8f, FontStyle.Bold),
+                    ForeColor = accentCol,
+                    Text = fItem.Source,
+                    Cursor = Cursors.Hand
+                };
+                var tLbl = new Label
+                {
+                    Left = 12, Top = 30, Width = cardW - 24, Height = 44,
+                    Font = new Font("Segoe UI", 9.8f, FontStyle.Bold),
+                    ForeColor = Color.White,
+                    Text = fItem.Title,
+                    Cursor = Cursors.Hand
+                };
+                var dLbl = new Label
+                {
+                    Left = 12, Top = 80, Width = cardW - 24, Height = 18,
+                    Font = new Font("Segoe UI", 8.2f),
+                    ForeColor = Color.FromArgb(134, 179, 146),
+                    Text = (String.IsNullOrEmpty(fItem.Date) ? "Latest" : fItem.Date) + "  •  Read more ›",
+                    Cursor = Cursors.Hand
+                };
+
+                EventHandler enter = delegate { isHover = true; fc.BackColor = Color.FromArgb(24, 34, 27); fc.Invalidate(); };
+                EventHandler leave = delegate { isHover = false; fc.BackColor = Color.FromArgb(18, 25, 20); fc.Invalidate(); };
+                EventHandler openFeed = delegate
+                {
+                    try { Process.Start(new ProcessStartInfo { FileName = fItem.Url, UseShellExecute = true }); }
+                    catch { }
+                };
+                foreach (Control c in new Control[] { fc, sLbl, tLbl, dLbl })
+                {
+                    c.MouseEnter += enter;
+                    c.MouseLeave += leave;
+                    c.Click += openFeed;
+                }
+                fc.Controls.AddRange(new Control[] { sLbl, tLbl, dLbl });
+                feedsStrip.Controls.Add(fc);
+            }
+            feedsStrip.ResumeLayout(true);
+        };
+
+        feedsStrip.Resize += delegate
+        {
+            if (loadedFeedItems.Count > 0) layoutFeedCards(loadedFeedItems);
+        };
+
+        FeedsPanel.GetHomeFeedsAsync(delegate(List<FeedItem> feedItems)
+        {
+            loadedFeedItems = feedItems ?? new List<FeedItem>();
+            layoutFeedCards(loadedFeedItems);
+        });
+
         rowsHost.ResumeLayout(true);
     }
 }
@@ -4685,8 +4753,9 @@ class MainForm : Form
         worker.DoWork += delegate(object s, DoWorkEventArgs e)
         {
             string remoteCode = DownloadTextWithFallback(
+                "https://raw.githubusercontent.com/cainn8221/launch/main/gamelibrary.cs",
                 "https://raw.githubusercontent.com/cainn8221/launch/main/GameLibrary.cs",
-                "https://raw.githubusercontent.com/cainn8221/launch/master/GameLibrary.cs"
+                "https://raw.githubusercontent.com/cainn8221/launch/master/gamelibrary.cs"
             );
             e.Result = remoteCode;
         };
